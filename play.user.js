@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         成都市中小学继续教育网站全自动在线挂机学习&自动添加学习记录
-// @namespace    none
+// @namespace    https://github.com/zcteo
 // @version      2.2.0
 // @description  全自动在线挂机学习&自动添加学习记录；更新日期：2026-12-20
 // @author       zcteo.cn@gmail.com
