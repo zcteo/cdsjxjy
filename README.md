@@ -1,0 +1,97 @@
+# 成都市中小学教师继续教育网 · 油猴脚本
+
+## 免责声明
+
+- 本仓库脚本**仅供学习与技术交流使用**，请在下载后 24 小时内删除。
+- 脚本**完全免费**，严禁倒卖、收费分发；若你是通过购买所得，请找卖家退款。
+- 脚本通过模拟页面操作完成学习流程，使用产生的一切后果（包括但不限于账号、学分、考核等）由使用者自行承担，作者不承担任何责任。
+- `play.user.js` 基于原作者（Zed）的脚本修改，请尊重原作者权益，未经允许请勿擅自修改并发布到其他平台
+- `replay.user.js` 为本仓库作者原创。
+- 如本仓库内容侵犯了你的权益，请联系删除。
+
+## 脚本简介
+
+仓库包含两个 Tampermonkey 脚本，分别对应网站的「在线学习」与「线下培训」两块业务。
+
+### play.user.js —— 在线挂机学习 / 自动学习记录
+
+- 原作者：Zed（本仓库在其 2.1.1 基础上做了修复与整理）
+- 匹配站点：`*://www.cdsjxjy.cn/cdcte/*`
+- 功能：
+  - 自动在「我的课程」里挑选还没学满学时的课程并进入播放页；
+  - 学习过程中自动处理弹出的「其他课程正在学习」确认框；
+  - 心跳响应里出现验证码时，自动把验证码填入弹窗并提交；
+  - 学时刷满后自动添加学习记录，然后切到下一门未完成课程，循环直到全部学完；
+  - 页面右上角显示提示通知（`#/user/center` 显示使用步骤引导）。
+- 依赖/授权：`unsafeWindow`、`GM_xmlhttpRequest`、`@connect api.cdsjxjy.cn`
+
+### replay.user.js —— 线下培训回放助手 / 一键完成问卷
+
+- 匹配站点：`https://www.cdsjxjy.cn/*`、`https://view.csslcloud.net/*`
+- 功能：
+  - 「课程回放」页右上角显示控制面板，可设置**刷课门数**与**同时窗口数**，点击「开始」后自动逐门刷课；
+  - 自动跳过服务端已完成/本地已刷满的课程；
+  - 播放窗口自动点击播放，按 2 秒步长累计已观看时长，达到目标时长自动关窗、开下一门；
+  - 内置卡死检测（窗口 60 秒未推进进度自动关窗重开）、token 保活（每 10 分钟发一次请求）和本地进度持久化；
+  - 「观看记录」页提供「一键完成问卷」面板，自动查询并批量提交固定答案。
+- 依赖/授权：`GM_xmlhttpRequest`、`GM_setValue`、`GM_getValue`、`@connect www.cdsjxjy.cn`
+- 注意：问卷答案目前仅适配 `ad1a2087-a431-422f-a6cc-e28a8cb0dde8` 这一份问卷；新增问卷需按 `QUESTIONNAIRE_ANSWERS` 的结构补充。
+
+## 实现原理
+
+### play.user.js
+
+1. **拦截 XHR 响应**
+   - 重写 `XMLHttpRequest.prototype.open`，对目标接口的请求对象在 `responseText` 上挂一个 getter。
+   - 页面读取 `responseText` 时（axios 读取响应文本），顺手把响应交给 `trigger()` 解析并缓存进 `dataMap`。
+   - 目标接口按**路径后缀**匹配（兼容相对路径与 `https://api.cdsjxjy.cn/prod/...` 绝对地址）：
+     - `/prod/stu/student/course/page/selected`（我的课程）
+     - `/prod/stu/student/course/study/start`（开始学习）
+     - `/prod/stu/student/course/study/heartbeat`（学习心跳）
+
+2. **心跳驱动流程**
+   - `handleStart()`：从 start 响应判断课程是否已学满；若响应 `hasOther` 则点击确认框的「确定」按钮。
+   - `handleCourseHeartbeat()`：每次心跳用 `data.duration` 与 start 响应里的 `requiredTime` 比较；
+     - 学满 → `handleCourseFinished()`：调用学习记录接口、重新拉课程列表、`handleRunCoursePage()` 自动选下一门课并跳转；
+     - `verifyCode` 非 null → `fillVerifyCode()`：轮询等待 `.el-dialog__wrapper` 渲染出输入框与 `.submit` 按钮，
+       填入验证码 → 派发 `input` 事件（让 Vue 的 v-model 更新）→ 点击提交；
+     - 等待弹窗渲染最多重试 15 次（300ms/次），失败时 `console.warn`。
+
+3. **主动请求**
+   - 用 `GM_xmlhttpRequest` 调 `https://api.cdsjxjy.cn`（页面 axios 的 baseURL 是 `https://api.cdsjxjy.cn/prod`）：
+     - `GET /prod/stu/learning/record/get`、`POST /prod/stu/learning/record`（学习记录）
+     - `POST /prod/stu/student/course/page/selected`（课程列表）
+   - token 取自 `localStorage.cdctetorage.user.token`，请求头带 `Token`、`X-Client-Type: student`。
+
+4. **路由与提示**
+   - 劫持 `history.pushState / replaceState`，并监听 `hashchange / popstate`，统一派发 `urlchange` → `begin()`，
+     根据 `location.hash` 切换「使用步骤」弹窗 / 「自动学习中」通知。
+
+### replay.user.js
+
+1. **双角色（跨域协作）**
+   - `www.cdsjxjy.cn` 主页面：控制面板 + 调度；
+   - `view.csslcloud.net` 播放窗口：worker。
+   - 两者通过 `GM_setValue / GM_getValue` 共享进度（`cdsjxjy_progress`），按 `recordid` 反查 `classId`。
+
+2. **主流程**
+   - 面板「开始」→ `POST /prod/offlinecourse/class/page/playback` 拉课程列表（按刷课门数）；
+   - 逐门 `checkPlaybackStatus`：
+     - `isnormal === 1` 或 `watchtime > liveTimeLimit` → 视为已完成，跳过；
+     - 否则计算目标秒数：`(liveTimeLimit + 10 - watchtime) * 60`；
+     - `studentlist` 取 `recordid` → `GetRecordUrl` 取回放地址 → 入队；
+   - `pump()` 按「同时窗口数」用 `window.open(url)` 开播放窗，开窗前先把该课进度写入 GM；
+   - `monitorTick()`（每 2 秒）：`watchedSec` 增长即确认起播；超 60 秒不推进则关窗重开；达到目标时长关窗并标记完成；
+   - 全部完成/出错后 `finishRun()` 清理定时器与窗口。
+
+3. **播放窗口 worker**
+   - 每 2 秒检查 `.iconfont.iconbofang` 播放按钮：
+     - 可见 → 点击播放；
+     - 隐藏（说明已在播放）→ `watchedSec += 2` 并写回 GM（`watchedAt` 记录最后推进时间）；
+     - 3 秒宽限期仍找不到按钮 → 刷新页面重试。
+
+4. **其他**
+   - token 保活：每 10 分钟请求一次列表接口，避免长时间挂机 token 失效；
+   - 本地进度：服务端未确认但本地已刷满时跳过；超过 2 天服务端仍未确认则判为失败，重新刷；
+   - 问卷：`POST /prod/offlineLiveUserAction/mypage` 查 `lookdb === 1` 且有答案的条目，
+     `POST /prod/questionnaireRecord/BatchRecord` 提交 `QUESTIONNAIRE_ANSWERS` 里的固定答案。
