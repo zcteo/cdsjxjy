@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         成都市中小学继续教育网站全自动在线挂机学习&自动添加学习记录
 // @namespace    https://github.com/zcteo
-// @version      2.2.1
+// @version      2.2.2
 // @description  全自动在线挂机学习&自动添加学习记录；脚本仅供学习与技术交流使用，作者不承担任何责任。更新日期：2026-12-20
 // @author       zcteo.cn@gmail.com
 // @license      AGPL-3.0-only
@@ -19,6 +19,9 @@
 // *****************************************************************************************
 
 // 修复记录：
+// 2026-12-20 2.2.2
+//   * 修复从其他页面跳转到 #/user/center 时提示弹窗重复弹出的问题
+//
 // 2026-12-20 2.2.1
 //   * 新增 @connect api.cdsjxjy.cn，避免 GM_xmlhttpRequest 触发跨站请求授权弹窗
 //
@@ -297,13 +300,24 @@
         prefixes.some((v) => location.hash.startsWith(v));
 
     let notificationInstance = null;
+    let beginTimer = null;
+    // Element 的 MessageBox 关闭后节点仍留在 DOM（display:none），判断是否已有可见弹窗
+    const hasVisibleMessageBox = () =>
+        [...document.querySelectorAll(".el-message-box__wrapper")].some(
+            (el) => el.style.display !== "none"
+        );
 
     const begin = () => {
-        const timer = setInterval(() => {
+        // 一次路由切换会连续触发多次 urlchange（pushState / replaceState / hashchange / popstate），
+        // 只保留一个定时器，避免提示弹窗重复弹出
+        if (beginTimer) return;
+        beginTimer = setInterval(() => {
             if (!unsafeWindow.ELEMENT) return;
-            clearInterval(timer);
+            clearInterval(beginTimer);
+            beginTimer = null;
 
             if (matchesHash(tipHashs)) {
+                if (hasVisibleMessageBox()) return;
                 unsafeWindow.ELEMENT.MessageBox.alert(
                     `
               <p>您已安装自动学习插件，以下是使用步骤</p>
