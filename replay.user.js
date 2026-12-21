@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         成都市中小学教师继续教育网-线下培训助手
 // @namespace    https://github.com/zcteo
-// @version      1.3.1
-// @description  课程自动回放，观看记录页面自动完成问卷；脚本仅供学习与技术交流使用，作者不承担任何责任。更新日期：2026-07-15
+// @version      1.3.2
+// @description  课程自动回放，观看记录页面自动完成问卷；脚本仅供学习与技术交流使用，作者不承担任何责任。更新日期：2026-12-21
 // @author       zcteo.cn@gmail.com
 // @license      AGPL-3.0-only
 // @match        https://www.cdsjxjy.cn/*
@@ -145,7 +145,8 @@
 
     // ==================================================================
     // 播放窗口 worker：仅在 view.csslcloud.net 生效
-    // 职责：每 WORKER_PROBE_INTERVAL 探测播放按钮；可见就点击，隐藏(正在播)则累加 watchedSec
+    // 职责：每 WORKER_PROBE_INTERVAL 探测播放按钮；可见就点击，隐藏(正在播)则累加 watchedSec；
+    //       持有 Screen Wake Lock 阻止自动息屏（仅页面可见时有效）
     // 规则：进度里找不到对应 recordid → 不接管；当日已刷满 → 不接管
     // ==================================================================
     function runWorker() {
@@ -160,6 +161,79 @@
         const loadTs = Date.now()
         let probeTimer = null
 
+        // ---------- 防息屏：Screen Wake Lock ----------
+        // 播放窗口是顶层 HTTPS 页面，可直接申请 screen wake lock；仅在页面可见时有效，
+        // 切后台/最小化会被浏览器自动释放，回到前台由 visibilitychange 重新申请。
+        // 拿不到锁不影响刷课（只打日志）；系统自动睡眠仍需系统级兜底。
+        let wakeLock = null
+        let wakeLockPending = false
+        let wakeLockWarned = false
+        let workerStopped = false
+
+        function getWakeLockApi() {
+            const navs = [navigator]
+            // 部分油猴管理器沙箱会包装 navigator，退回到页面原生对象再找一次
+            if (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow.navigator) navs.push(unsafeWindow.navigator)
+            for (const n of navs) {
+                if (n && n.wakeLock && typeof n.wakeLock.request === 'function') return n.wakeLock
+            }
+            return null
+        }
+
+        function safeRelease(lock) {
+            try {
+                Promise.resolve(lock.release()).catch(() => { })
+            } catch (err) { }
+        }
+
+        async function acquireWakeLock() {
+            if (workerStopped || wakeLock || wakeLockPending) return
+            if (document.visibilityState !== 'visible') return // 不可见时 request 会被拒，等 visibilitychange
+            const api = getWakeLockApi()
+            if (!api) {
+                if (!wakeLockWarned) {
+                    wakeLockWarned = true
+                    console.warn(logpre(), '当前浏览器不支持 Wake Lock，无法阻止自动息屏，请自行保持系统常亮')
+                }
+                return
+            }
+            wakeLockPending = true
+            try {
+                const lock = await api.request('screen')
+                if (workerStopped) {
+                    safeRelease(lock)
+                    return
+                }
+                wakeLock = lock
+                wakeLockWarned = false
+                console.log(logpre(), '已获取 Wake Lock：运行期间阻止自动息屏')
+                lock.addEventListener('release', () => {
+                    if (wakeLock !== lock) return // 主动释放，已由 releaseWakeLock 处理
+                    wakeLock = null
+                    console.log(logpre(), 'Wake Lock 已释放（页面切后台/最小化时浏览器会自动释放）')
+                })
+            } catch (err) {
+                if (!wakeLockWarned) {
+                    wakeLockWarned = true
+                    console.warn(logpre(), '申请 Wake Lock 失败:', (err && err.message) || err)
+                }
+            } finally {
+                wakeLockPending = false
+            }
+        }
+
+        function releaseWakeLock() {
+            if (!wakeLock) return
+            const lock = wakeLock
+            wakeLock = null
+            safeRelease(lock)
+        }
+
+        function onVisibilityChange() {
+            if (document.visibilityState === 'visible') acquireWakeLock()
+        }
+        document.addEventListener('visibilitychange', onVisibilityChange)
+
         function readEntry() {
             const p = getProgress()
             const cid = findClassIdByRecordid(p, recordid)
@@ -168,10 +242,13 @@
         }
 
         function stopAll() {
+            workerStopped = true
             if (probeTimer) {
                 clearInterval(probeTimer)
                 probeTimer = null
             }
+            releaseWakeLock()
+            document.removeEventListener('visibilitychange', onVisibilityChange)
         }
 
         function playBtn() {
@@ -190,6 +267,7 @@
                 stopAll()
                 return
             } // 已刷满
+            acquireWakeLock() // 确认接管后申请防息屏（幂等：仅在页面可见且未持有锁时发起）
             const el = playBtn()
             if (!el) {
                 // 按钮未渲染：宽限期内等 SDK 初始化，超过则判定登录失败、刷新重试

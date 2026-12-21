@@ -32,6 +32,7 @@
   - 「课程回放」页右上角显示控制面板，可设置**刷课门数**与**同时窗口数**，点击「开始」后自动逐门刷课；
   - 自动跳过服务端已完成/本地已刷满的课程；
   - 播放窗口自动点击播放，按 2 秒步长累计已观看时长，达到目标时长自动关窗、开下一门；
+  - 播放窗口持有 Screen Wake Lock，运行期间阻止自动息屏（页面需保持可见，切后台/最小化会释放）；
   - 内置卡死检测（窗口 60 秒未推进进度自动关窗重开）、token 保活（每 10 分钟发一次请求）和本地进度持久化；
   - 「观看记录」页提供「一键完成问卷」面板，自动查询并批量提交固定答案。
 - 依赖/授权：`GM_xmlhttpRequest`、`GM_setValue`、`GM_getValue`、`@connect www.cdsjxjy.cn`
@@ -89,9 +90,12 @@
      - 可见 → 点击播放；
      - 隐藏（说明已在播放）→ `watchedSec += 2` 并写回 GM（`watchedAt` 记录最后推进时间）；
      - 3 秒宽限期仍找不到按钮 → 刷新页面重试。
+   - 防息屏：申请 `navigator.wakeLock.request('screen')`，每 2 秒 tick 幂等补申请，
+     监听 `visibilitychange` 回前台重申请，刷满/停止时释放；浏览器不支持或申请失败只打日志，不影响刷课。
 
 4. **其他**
    - token 保活：每 10 分钟请求一次列表接口，避免长时间挂机 token 失效；
    - 本地进度：服务端未确认但本地已刷满时跳过；超过 2 天服务端仍未确认则判为失败，重新刷；
    - 问卷：`POST /prod/offlineLiveUserAction/mypage` 查 `lookdb === 1` 且有答案的条目，
-     `POST /prod/questionnaireRecord/BatchRecord` 提交 `QUESTIONNAIRE_ANSWERS` 里的固定答案。
+     `POST /prod/questionnaireRecord/BatchRecord` 提交 `QUESTIONNAIRE_ANSWERS` 里的固定答案；
+   - 防息屏局限：Screen Wake Lock 只能阻止自动息屏（且页面可见时有效），系统自动睡眠需自行用系统设置或 Awake 工具兜底。
