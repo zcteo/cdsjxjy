@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         成都市中小学教师继续教育网-线下培训助手
 // @namespace    https://github.com/zcteo
-// @version      1.3.6
+// @version      1.4.0
 // @description  课程自动回放，观看记录页面自动完成问卷；脚本仅供学习与技术交流使用，作者不承担任何责任。更新日期：2026-12-22
 // @author       zcteo.cn@gmail.com
 // @license      AGPL-3.0-only
@@ -11,6 +11,7 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_info
+// @grant        unsafeWindow
 // @connect      www.cdsjxjy.cn
 // @run-at       document-idle
 // ==/UserScript==
@@ -40,8 +41,8 @@
     function getWorkerReloadMs(step) {
         return (step || getClickStreakStep()) * 3 * WORKER_PROBE_INTERVAL
     }
-    function getStartTimeoutMs() {
-        return getWorkerReloadMs() * 4 + 3000
+    function getStartTimeoutMs(step) {
+        return getWorkerReloadMs(step) * 4 + 3000
     }
 
     // 问卷答案库：key 为 queId，value 为固定的 recordList（提交时仅 projectId 改为对应 classId）
@@ -144,7 +145,7 @@
         GM_setValue(PROGRESS_KEY, p)
     }
 
-    // ---------- 面板设置持久化（刷课门数、同时窗口数）----------
+    // ---------- 面板设置持久化（刷课门数、同时窗口数、起播重试步进）----------
     const SETTINGS_KEY = 'cdsjxjy_settings'
     function getSettings() {
         return GM_getValue(SETTINGS_KEY, {}) || {}
@@ -162,13 +163,14 @@
 
     // ==================================================================
     // 播放窗口 worker：仅在 view.csslcloud.net 生效
-    // 职责：每 WORKER_PROBE_INTERVAL 探测播放按钮；可见就点击，隐藏(正在播)则累加 watchedSec；
+    // 职责：每 WORKER_PROBE_INTERVAL 检查播放状态（有 video 看 video.paused，否则看播放按钮显隐）：
+    //       在播则按 video.currentTime 增量累加 watchedSec；未播则点击/兜底播放/刷新重试；
     //       持有 Screen Wake Lock 阻止自动息屏（仅页面可见时有效）
-    // 规则：进度里找不到对应 recordid → 不接管；当日已刷满 → 不接管
+    // 规则：进度里找不到对应 recordid → 不接管；已刷满 → 停止接管
     // ==================================================================
     function runWorker() {
         function getUrlParam(name) {
-            const r = new RegExp('(?:^|&)' + name + '=([^&]*)', 'i').exec(location.search.substr(1))
+            const r = new RegExp('(?:^|&)' + name + '=([^&]*)', 'i').exec(location.search.slice(1))
             return r ? decodeURIComponent(r[1]).split('?')[0] : ''
         }
         const recordid = getUrlParam('recordid')
@@ -337,17 +339,14 @@
         function addWatched(e, delta) {
             const p = getProgress()
             const d = p[e.classId]
-            if (d && d.watchedSec < d.targetSec) {
+            if (!d) return
+            if (d.watchedSec < d.targetSec) {
                 d.watchedSec = (d.watchedSec || 0) + delta
                 d.watchedAt = Date.now()
                 p[e.classId] = d
                 saveProgress(p)
             }
-            if (d && d.watchedSec >= d.targetSec) {
-                stopAll()
-                return true
-            }
-            return false
+            if (d.watchedSec >= d.targetSec) stopAll() // 已刷满
         }
 
         const CLICK_STREAK_STEP = getClickStreakStep() // 起播重试步进（主窗口面板可配置，默认 3）
@@ -581,47 +580,104 @@
 
     // ---------- UI ----------
     let panel, tbody, statusEl
-    const courses = [] // 显示用：{classId, className, status, watchedSec, targetSec, recordid, url, error, note}
+    const courses = [] // 显示用：{classId, className, status, watchedSec, targetSec, recordid, url, error, note, retries}
     const queue = [] // 待开窗课程
-    const active = [] // {win, classId, startWatchedSec, started}
+    const active = [] // {win, classId, startWatchedSec, lastWatchedSec, openedAt, lastProgressAt, started}
 
-    function buildUI() {
-        panel = document.createElement('div')
-        panel.style.cssText =
-            'position:fixed;top:12px;right:12px;z-index:999999;width:520px;max-height:80vh;' +
-            'overflow:auto;background:#fff;border:1px solid #ccc;border-radius:8px;' +
-            'box-shadow:0 4px 16px rgba(0,0,0,.2);font-size:13px;color:#333;' +
-            'font-family:Arial,Microsoft YaHei,sans-serif;'
-
-        panel.innerHTML =
-            '<div style="padding:8px 10px;background:#1677ff;color:#fff;border-radius:8px 8px 0 0;' +
-            'display:flex;justify-content:space-between;align-items:center;cursor:move" id="ph_head">' +
-            '<b>课程回放；刷课过程中请勿刷新页面，并允许本站弹窗</b><span id="ph_close" style="cursor:pointer">✕</span></div>' +
-            '<div style="padding:10px">' +
+    // 面板内容：输入/按钮用站点 Element 的 class，外观跟原站一致
+    function panelBodyHtml() {
+        return (
+            '<div>' +
+            '<span id="ph_close" class="el-icon-close" title="关闭" style="position:absolute;top:12px;right:12px;cursor:pointer;font-size:16px;color:#909399"></span>' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px">' +
-            '刷课门数 <input id="ph_count" type="number" value="10" min="1" style="width:60px" />' +
-            '同时窗口数 <input id="ph_conc" type="number" value="3" min="1" style="width:55px" />' +
-            '起播重试步进 <input id="ph_step" type="number" value="3" min="1" style="width:50px" />' +
+            '刷课门数 <span class="el-input el-input--mini" style="width:64px"><input id="ph_count" class="el-input__inner" type="number" value="10" min="1" /></span>' +
+            '同时窗口数 <span class="el-input el-input--mini" style="width:58px"><input id="ph_conc" class="el-input__inner" type="number" value="3" min="1" /></span>' +
+            '起播重试步进 <span class="el-input el-input--mini" style="width:54px"><input id="ph_step" class="el-input__inner" type="number" value="3" min="1" /></span>' +
             '</div>' +
-            '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
-            '<button id="ph_start" style="cursor:pointer">开始</button>' +
-            '<button id="ph_stop" style="cursor:pointer" disabled>停止</button>' +
-            '<button id="ph_clear" style="cursor:pointer">清除进度</button>' +
+            '<div style="display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
+            '<button id="ph_start" class="el-button el-button--primary el-button--mini">开始</button>' +
+            '<button id="ph_stop" class="el-button el-button--danger el-button--mini" disabled>停止</button>' +
+            '<button id="ph_clear" class="el-button el-button--danger el-button--mini">清除进度</button>' +
             '</div>' +
-            '<div id="ph_hint" style="margin-bottom:6px;color:#888;line-height:1.5">' +
+            '<div id="ph_hint" style="margin-bottom:6px;color:#909399;line-height:1.5">' +
             '默认并发推荐 3；如果网络环境较差，请调小并发数并增大「起播重试步进」。' +
             '（步进单位 2 秒：连续点不起来时，第 1×步进自动静音、2×步进直调 video.play()、3×步进刷新页面）' +
             '</div>' +
-            '<div id="ph_status" style="margin-bottom:6px;color:#888">等待开始…</div>' +
+            '<div id="ph_status" style="margin-bottom:6px;color:#909399">等待开始…</div>' +
             '<table style="width:100%;border-collapse:collapse">' +
             '<thead><tr>' +
-            '<th style="text-align:left;border-bottom:1px solid #eee;padding:4px">className</th>' +
-            '<th style="text-align:right;border-bottom:1px solid #eee;padding:4px;width:120px;white-space:nowrap">状态</th>' +
-            '<th style="text-align:right;border-bottom:1px solid #eee;padding:4px;width:120px;white-space:nowrap">已刷/目标(秒)</th>' +
+            '<th style="text-align:left;border-bottom:1px solid #ebeef5;padding:4px">className</th>' +
+            '<th style="text-align:right;border-bottom:1px solid #ebeef5;padding:4px;width:120px;white-space:nowrap">状态</th>' +
+            '<th style="text-align:right;border-bottom:1px solid #ebeef5;padding:4px;width:120px;white-space:nowrap">已刷/目标(秒)</th>' +
             '</tr></thead><tbody id="ph_tbody"></tbody></table>' +
             '</div>'
+        )
+    }
 
-        document.body.appendChild(panel)
+    // Notification 外壳需要的样式（只注入一次）
+    function injectPanelStyle() {
+        if (document.getElementById('cdsjxjy-panel-style')) return
+        const st = document.createElement('style')
+        st.id = 'cdsjxjy-panel-style'
+        st.textContent =
+            '.cdsjxjy-notif{width:520px!important;max-width:92vw;max-height:80vh!important;overflow-y:auto!important;overflow-x:hidden!important;padding:12px 16px!important;z-index:999999!important;transition:none!important;}' +
+            '.cdsjxjy-notif--survey{width:460px!important;}' +
+            '.cdsjxjy-notif .el-notification__group{width:100%;margin-left:0!important;margin-right:0!important;}' +
+            '.cdsjxjy-notif .el-notification__title{cursor:move;}' +
+            '.cdsjxjy-notif .el-notification__content{margin-top:8px!important;}' +
+            '.cdsjxjy-notif .el-notification__icon{display:none!important;}' +
+            '.cdsjxjy-notif .el-notification__content p{margin:0;}' +
+            '.cdsjxjy-notif.cdsjxjy-hidden{display:none!important;}' +
+            '.cdsjxjy-notif .el-button[disabled]{opacity:.5;cursor:not-allowed;}' +
+            '.cdsjxjy-notif input[type=number].el-input__inner{padding-left:6px!important;padding-right:2px!important;}'
+        document.head.appendChild(st)
+    }
+
+    // 等站点的 Element UI 就绪（ELEMENT 是页面异步加载的全局对象）
+    function waitElement(cb) {
+        let warned = false
+        const tryFind = () => {
+            const EM = (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow.ELEMENT) || null
+            if (EM && typeof EM.Notification === 'function') {
+                cb(EM)
+                return
+            }
+            if (!warned) {
+                warned = true
+                console.warn(logpre(), '未检测到站点的 ELEMENT，等待加载…')
+            }
+            setTimeout(tryFind, 500)
+        }
+        tryFind()
+    }
+
+    // 用 Notification 做外壳（只建一次，之后用 cdsjxjy-hidden 类切显隐）；返回 $el
+    function createNotification(EM, opts) {
+        injectPanelStyle()
+        const base = EM.Notification(
+            Object.assign(
+                {
+                    dangerouslyUseHTMLString: true,
+                    duration: 0,
+                    showClose: false,
+                },
+                opts
+            )
+        )
+        // Element UI 2.x 返回 Vue 实例（$el 为 .el-notification），兼容返回 { $el } / { vm: { $el } }
+        const node = (base && base.$el) || (base && base.vm && base.vm.$el) || null
+        if (!node) {
+            console.warn(logpre(), 'ELEMENT.Notification 返回异常')
+            return null
+        }
+        // 两个面板分别在不同路由显示，各自从顶部 16px 开始（Element 默认会按已有实例累加 top 偏移）
+        if (base && 'verticalOffset' in base) base.verticalOffset = 16
+        return node
+    }
+
+    // 挂好引用、恢复设置、绑定事件
+    function finishMount(node, dragHandle) {
+        panel = node
         tbody = panel.querySelector('#ph_tbody')
         statusEl = panel.querySelector('#ph_status')
 
@@ -633,14 +689,26 @@
 
         panel.querySelector('#ph_close').onclick = () => {
             panelClosedHash = location.hash
-            panel.style.display = 'none'
+            panel.classList.add('cdsjxjy-hidden')
         }
         panel.querySelector('#ph_start').onclick = onStart
         panel.querySelector('#ph_stop').onclick = onStop
         panel.querySelector('#ph_clear').onclick = onClear
 
-        makeDraggable(panel, panel.querySelector('#ph_head'))
+        if (dragHandle) makeDraggable(panel, dragHandle)
         applyRouteVisibility()
+    }
+
+    function buildUI() {
+        if (panel) return
+        waitElement((EM) => {
+            const node = createNotification(EM, {
+                title: '课程回放；刷课过程中请勿刷新页面，并允许本站弹窗',
+                message: panelBodyHtml(),
+                customClass: 'cdsjxjy-notif',
+            })
+            if (node) finishMount(node, node.querySelector('.el-notification__title'))
+        })
     }
 
     const TARGET_HASH = '#/offlineTraining/courseReplay'
@@ -653,55 +721,59 @@
     let surveyBusy = false // 一键作答进行中，避免重复触发
     const surveys = [] // 待作答问卷列表 [{classId, className, queId, status, error}]
 
-    // 一键完成问卷面板：仅在 viewingRecords 路由显示
-    function buildSurveyPanel() {
-        surveyPanel = document.createElement('div')
-        surveyPanel.style.cssText =
-            'position:fixed;top:12px;right:12px;z-index:999999;width:460px;max-height:80vh;' +
-            'overflow:auto;background:#fff;border:1px solid #ccc;border-radius:8px;' +
-            'box-shadow:0 4px 16px rgba(0,0,0,.2);font-size:13px;color:#333;' +
-            'font-family:Arial,Microsoft YaHei,sans-serif;'
-
-        surveyPanel.innerHTML =
-            '<div style="padding:8px 10px;background:#1677ff;color:#fff;border-radius:8px 8px 0 0;' +
-            'display:flex;justify-content:space-between;align-items:center;cursor:move" id="ph_q_head">' +
-            '<b>一键完成问卷</b><span id="ph_q_close" style="cursor:pointer">✕</span></div>' +
-            '<div style="padding:10px">' +
+    // 问卷面板内容：同样用 Element 的 class
+    function surveyBodyHtml() {
+        return (
+            '<div>' +
+            '<span id="ph_q_close" class="el-icon-close" title="关闭" style="position:absolute;top:12px;right:12px;cursor:pointer;font-size:16px;color:#909399"></span>' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
-            'pageNum <input id="ph_q_pn" type="number" value="1" style="width:55px" />' +
-            'pageSize <input id="ph_q_ps" type="number" value="1000" style="width:60px" />' +
-            '<button id="ph_q_query" style="cursor:pointer">查询</button>' +
-            '<button id="ph_q_all" style="cursor:pointer" disabled>一键完成问卷</button>' +
+            'pageNum <span class="el-input el-input--mini" style="width:54px"><input id="ph_q_pn" class="el-input__inner" type="number" value="1" /></span>' +
+            'pageSize <span class="el-input el-input--mini" style="width:60px"><input id="ph_q_ps" class="el-input__inner" type="number" value="1000" /></span>' +
+            '<button id="ph_q_query" class="el-button el-button--primary el-button--mini" style="margin-left:10px">查询</button>' +
+            '<button id="ph_q_all" class="el-button el-button--success el-button--mini" disabled>一键完成</button>' +
             '</div>' +
-            '<div id="ph_q_status" style="margin-bottom:6px;color:#888">请先点击查询…</div>' +
+            '<div id="ph_q_status" style="margin-bottom:6px;color:#909399">请先点击查询…</div>' +
             '<table style="width:100%;border-collapse:collapse">' +
             '<thead><tr>' +
-            '<th style="text-align:left;border-bottom:1px solid #eee;padding:4px">课程名称</th>' +
-            '<th style="text-align:right;border-bottom:1px solid #eee;padding:4px;width:130px;white-space:nowrap">操作</th>' +
+            '<th style="text-align:left;border-bottom:1px solid #ebeef5;padding:4px">课程名称</th>' +
+            '<th style="text-align:right;border-bottom:1px solid #ebeef5;padding:4px;width:130px;white-space:nowrap">操作</th>' +
             '</tr></thead><tbody id="ph_q_tbody"></tbody></table>' +
             '</div>'
+        )
+    }
 
-        document.body.appendChild(surveyPanel)
-        surveyTbody = surveyPanel.querySelector('#ph_q_tbody')
-        surveyStatusEl = surveyPanel.querySelector('#ph_q_status')
+    // 一键完成问卷面板：仅在 viewingRecords 路由显示
+    function buildSurveyPanel() {
+        if (surveyPanel) return
+        waitElement((EM) => {
+            const node = createNotification(EM, {
+                title: '自动完成问卷',
+                message: surveyBodyHtml(),
+                customClass: 'cdsjxjy-notif cdsjxjy-notif--survey',
+            })
+            if (!node) return
+            surveyPanel = node
+            surveyTbody = surveyPanel.querySelector('#ph_q_tbody')
+            surveyStatusEl = surveyPanel.querySelector('#ph_q_status')
 
-        surveyPanel.querySelector('#ph_q_close').onclick = () => {
-            surveyClosedHash = location.hash
-            surveyPanel.style.display = 'none'
-        }
-        surveyPanel.querySelector('#ph_q_query').onclick = querySurveys
-        surveyPanel.querySelector('#ph_q_all').onclick = onFillAll
+            surveyPanel.querySelector('#ph_q_close').onclick = () => {
+                surveyClosedHash = location.hash
+                surveyPanel.classList.add('cdsjxjy-hidden')
+            }
+            surveyPanel.querySelector('#ph_q_query').onclick = querySurveys
+            surveyPanel.querySelector('#ph_q_all').onclick = onFillAll
 
-        // 事件委托：点击某行「完成问卷」按钮
-        surveyTbody.addEventListener('click', (e) => {
-            const btn = e.target.closest('button[data-i]')
-            if (!btn) return
-            const i = Number(btn.getAttribute('data-i'))
-            doOneSurvey(i)
+            // 事件委托：点击某行「完成问卷」按钮
+            surveyTbody.addEventListener('click', (e) => {
+                const btn = e.target.closest('button[data-i]')
+                if (!btn) return
+                const i = Number(btn.getAttribute('data-i'))
+                doOneSurvey(i)
+            })
+
+            makeDraggable(surveyPanel, surveyPanel.querySelector('.el-notification__title'))
+            applySurveyVisibility()
         })
-
-        makeDraggable(surveyPanel, surveyPanel.querySelector('#ph_q_head'))
-        applySurveyVisibility()
     }
 
     function setSurveyStatus(t) {
@@ -829,10 +901,10 @@
         if (match) {
             if (location.hash === surveyClosedHash) return // 已在此路由手动关闭，保持隐藏
             if (!document.body.contains(surveyPanel)) document.body.appendChild(surveyPanel)
-            surveyPanel.style.display = ''
+            surveyPanel.classList.remove('cdsjxjy-hidden')
         } else {
             surveyClosedHash = null // 离开该路由，重置关闭标记
-            surveyPanel.style.display = 'none'
+            surveyPanel.classList.add('cdsjxjy-hidden')
         }
     }
 
@@ -844,10 +916,10 @@
             if (location.hash === panelClosedHash) return // 已在此路由手动关闭，保持隐藏
             // SPA 切换路由可能把面板从 DOM 移除，这里确保重新挂载
             if (!document.body.contains(panel)) document.body.appendChild(panel)
-            panel.style.display = ''
+            panel.classList.remove('cdsjxjy-hidden')
         } else {
             panelClosedHash = null // 离开该路由，重置关闭标记
-            panel.style.display = 'none'
+            panel.classList.add('cdsjxjy-hidden')
         }
     }
 
@@ -875,6 +947,11 @@
         if (statusEl) statusEl.textContent = t
     }
 
+    // 秒数显示取整（watchedSec 是按 video.currentTime 增量累加的浮点数）
+    function fmtSec(v) {
+        return Math.floor(Number(v) || 0)
+    }
+
     function render() {
         if (!tbody) return
         tbody.innerHTML = ''
@@ -884,7 +961,7 @@
             if (c.error) {
                 statusText = '⚠' + c.error
             } else if (c.status === 'skipped') {
-                statusText = '已跳过' + (c.note ? '(' + c.note + ')' : '')
+                statusText = c.note || '已跳过'
             } else if (c.status === 'done') {
                 statusText = '已完成'
             } else if (c.status === 'running') {
@@ -892,7 +969,7 @@
             } else {
                 statusText = '排队中'
             }
-            const progress = (c.watchedSec || 0) + ' / ' + (c.targetSec || 0)
+            const progress = fmtSec(c.watchedSec) + ' / ' + fmtSec(c.targetSec)
             tr.innerHTML =
                 '<td style="padding:4px;border-bottom:1px solid #f2f2f2">' +
                 escapeHtml(c.className) +
@@ -930,7 +1007,11 @@
             return
         }
         saveSettings({ count: totalCount, conc: concurrency, clickStep })
-        startTimeoutMs = getWorkerReloadMs(clickStep) * 4 + 3000
+        startTimeoutMs = getStartTimeoutMs(clickStep)
+
+        // 点击开始后清除面板上的静态提示（#ph_hint）
+        const hintEl = panel.querySelector('#ph_hint')
+        if (hintEl) hintEl.remove()
 
         started = true
         panel.querySelector('#ph_start').disabled = true
@@ -1109,6 +1190,29 @@
         }
     }
 
+    // 关闭播放窗口（跨域允许主窗口关自己 open 的窗）
+    function closeWin(w) {
+        try {
+            w.close()
+        } catch (e) { }
+    }
+
+    // 关窗后重开：放回队首并返回 true；重开次数用尽则记为错误并返回 false
+    function requeueCourse(c, errLabel, exhaustedLog) {
+        c.retries = (c.retries || 0) + 1
+        if (c.retries > MAX_START_RETRIES) {
+            c.status = 'error'
+            c.error = errLabel + '(已重开' + (c.retries - 1) + '次)'
+            console.log(logpre(), exhaustedLog, c.className)
+            render()
+            return false
+        }
+        c.status = 'pending'
+        queue.unshift(c)
+        render()
+        return true
+    }
+
     // 每 WORKER_PROBE_INTERVAL：读 watchedSec 判起播/到点关窗；窗口提前关闭则标记错误；空位则 pump
     function monitorTick() {
         if (stopped) return
@@ -1128,7 +1232,7 @@
             // watchedSec 相比开窗时增长 → 确认已起播，允许开下一个窗口
             if (!a.started && c.watchedSec > a.startWatchedSec) {
                 a.started = true
-                console.log(logpre(), '已确认起播:', c.className, 'watchedSec=', c.watchedSec)
+                console.log(logpre(), '已确认起播:', c.className, 'watchedSec=', fmtSec(c.watchedSec))
             }
 
             let closed = false
@@ -1142,18 +1246,9 @@
             // （worker 反复"点击播放"却起不来，或进度里找不到记录）→ 关窗重开。
             // 没有这段的话 pendingStart 会一直为 true，pump 永远不开下一门，整个队列卡死。
             if (!closed && !a.started && Date.now() - a.openedAt > startTimeoutMs) {
-                try {
-                    a.win.close()
-                } catch (e) { }
+                closeWin(a.win)
                 active.splice(i, 1)
-                c.retries = (c.retries || 0) + 1
-                if (c.retries > MAX_START_RETRIES) {
-                    c.status = 'error'
-                    c.error = '起播超时(已重开' + (c.retries - 1) + '次)'
-                    console.log(logpre(), '起播超时且重开次数用尽，跳过该课程:', c.className)
-                } else {
-                    c.status = 'pending'
-                    queue.unshift(c)
+                if (requeueCourse(c, '起播超时', '起播超时且重开次数用尽，跳过该课程:')) {
                     console.log(
                         logpre(),
                         '起播超时',
@@ -1162,42 +1257,28 @@
                         c.className
                     )
                 }
-                render()
                 continue
             }
 
             // 卡死检测：窗口仍开着、已起播、但超过 STALL_MS 未推进 → worker 卡死
             // 关窗并放回队列头重开（用户手动关窗时 closed 已为 true，不会走到这里）
             if (!closed && a.started && c.watchedSec < c.targetSec) {
-                const stalledFor = Date.now() - (a.lastProgressAt || a.openedAt)
-                if (stalledFor > STALL_MS) {
-                    try {
-                        a.win.close()
-                    } catch (e) { }
+                if (Date.now() - (a.lastProgressAt || a.openedAt) > STALL_MS) {
+                    closeWin(a.win)
                     active.splice(i, 1)
-                    c.retries = (c.retries || 0) + 1
-                    if (c.retries > MAX_START_RETRIES) {
-                        c.status = 'error'
-                        c.error = '卡死(已重开' + (c.retries - 1) + '次)'
-                        console.log(logpre(), 'worker 卡死且重开次数用尽，跳过该课程:', c.className)
-                    } else {
-                        c.status = 'pending'
-                        queue.unshift(c)
+                    if (requeueCourse(c, '卡死', 'worker 卡死且重开次数用尽，跳过该课程:')) {
                         console.log(logpre(), 'worker 卡死超', STALL_MS / 1000, 's，关窗重开:', c.className)
                     }
-                    render()
                     continue
                 }
             }
 
-            // 到目标时长 → 主窗口关窗（跨域允许 close 自己 open 的窗）
+            // 到目标时长 → 主窗口关窗
             if (!closed && c.watchedSec >= c.targetSec) {
-                try {
-                    a.win.close()
-                } catch (e) { }
+                closeWin(a.win)
                 closed = true
                 c.status = 'done'
-                console.log(logpre(), '达到目标时长，已关闭窗口:', c.className, c.watchedSec, '>=', c.targetSec)
+                console.log(logpre(), '达到目标时长，已关闭窗口:', c.className, fmtSec(c.watchedSec), '>=', fmtSec(c.targetSec))
             }
 
             if (closed) {
@@ -1234,11 +1315,7 @@
             clearInterval(keepaliveTimer)
             keepaliveTimer = null
         }
-        for (const a of active) {
-            try {
-                a.win.close()
-            } catch (e) { }
-        }
+        for (const a of active) closeWin(a.win)
         active.length = 0
         queue.length = 0
         panel.querySelector('#ph_start').disabled = false
@@ -1268,8 +1345,10 @@
         return
     }
 
+    let inited = false
     function init() {
-        if (document.getElementById('ph_tbody')) return
+        if (inited) return
+        inited = true
         console.log(logpre(), '脚本已加载' + (SCRIPT_VERSION ? ' v' + SCRIPT_VERSION : ''), '@', location.href)
         buildUI()
         buildSurveyPanel()

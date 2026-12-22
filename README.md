@@ -29,7 +29,7 @@
 
 - 匹配站点：`https://www.cdsjxjy.cn/*`、`https://view.csslcloud.net/*`
 - 功能：
-  - 「课程回放」页右上角显示控制面板，可设置**刷课门数**、**同时窗口数**与**起播重试步进**，点击「开始」后自动逐门刷课；
+  - 「课程回放」页右上角显示控制面板（用站点 Element UI 的 `Notification` 做外壳，与「一键完成问卷」面板同一套做法），可设置**刷课门数**、**同时窗口数**与**起播重试步进**，点击「开始」后自动逐门刷课；
     面板说明：默认并发推荐 3；如果网络环境较差，请调小并发数并增大「起播重试步进」；
   - 自动跳过服务端已完成/本地已刷满的课程；
   - 播放窗口自动点击播放，按视频真实进度（`video.currentTime` 增量，单次最多 90s）累计已观看时长，达到目标时长自动关窗、开下一门；
@@ -38,7 +38,7 @@
   - 播放窗口持有 Screen Wake Lock，运行期间阻止自动息屏（页面需保持可见，切后台/最小化会释放）；
   - 内置卡死检测（未起播 75 秒 / 已起播 180 秒未推进自动关窗重开）、token 保活（每 10 分钟发一次请求）和本地进度持久化；
   - 「观看记录」页提供「一键完成问卷」面板，自动查询并批量提交固定答案。
-- 依赖/授权：`GM_xmlhttpRequest`、`GM_setValue`、`GM_getValue`、`GM_info`、`@connect www.cdsjxjy.cn`
+- 依赖/授权：`GM_xmlhttpRequest`、`GM_setValue`、`GM_getValue`、`GM_info`、`unsafeWindow`、`@connect www.cdsjxjy.cn`
 - 注意：问卷答案目前仅适配 `ad1a2087-a431-422f-a6cc-e28a8cb0dde8` 这一份问卷；新增问卷需按 `QUESTIONNAIRE_ANSWERS` 的结构补充。
 
 ## 实现原理
@@ -90,7 +90,18 @@
      （每门最多重开 3 次，超过记为错误并继续后面的课程）；达到目标时长关窗并标记完成；
    - 全部完成/出错后 `finishRun()` 清理定时器与窗口。
 
-3. **播放窗口 worker**
+3. **面板（Element Notification 外壳）**
+   - 主控制面板与「一键完成问卷」面板都用站点的 `unsafeWindow.ELEMENT.Notification` 做外壳（`waitElement()` 每 500ms 轮询直到 `ELEMENT` 就绪）：
+     `Notification({ title, message: 面板 HTML, dangerouslyUseHTMLString: true, duration: 0, showClose: false, customClass: 'cdsjxjy-notif' })`，
+     用返回的 `$el` 当容器（主面板宽 520px；问卷面板加 `cdsjxjy-notif--survey`，宽 460px，刚好放下一排输入框和按钮）。
+   - 面板只建一次，显隐靠切换 `cdsjxjy-hidden` 类（CSS `display:none!important`），不改 Notification 的 `visible`；
+     关闭按钮是面板内容里的 `#ph_close` / `#ph_q_close`（`el-icon-close`，绝对定位在面板右上角）；拖拽用 Notification 的标题 `.el-notification__title`；
+     创建后把实例的 `verticalOffset` 重置为 16，两块面板各自从顶部开始（它们在不同路由显示）。
+   - 输入框/按钮用站点的 `el-input el-input--mini`、`el-button el-button--primary/--danger/--success/--small/--text` 等 class；
+     注入的 `#cdsjxjy-panel-style` 把 Notification 宽度覆为 520px（问卷面板 460px）、去内边距/图标、z-index 提到 999999、禁用过渡动画。
+   - 主面板点击「开始」后移除静态提示 `#ph_hint`。
+
+4. **播放窗口 worker**
    - 每 2 秒检查播放状态：能拿到 `<video>`（顶层或同源 iframe）时以 `video.paused` 为准，拿不到再退回看
      `.iconfont.iconbofang` 播放按钮的显隐：
      - 正在播放 → 按 `video.currentTime` 的真实增量（`min(ΔcurrentTime, Δ墙钟)`，单次上限 90s）累加 `watchedSec` 并写回 GM（`watchedAt` 记录最后推进时间）；这样后台 tab 的定时器被节流到 1 分钟一次也不会少算；
@@ -103,7 +114,7 @@
    - 防息屏：申请 `navigator.wakeLock.request('screen')`，每 2 秒 tick 幂等补申请，
      监听 `visibilitychange` 回前台重申请，刷满/停止时释放；浏览器不支持或申请失败只打日志，不影响刷课。
 
-4. **其他**
+5. **其他**
    - token 保活：每 10 分钟请求一次列表接口，避免长时间挂机 token 失效；
    - 本地进度：服务端未确认但本地已刷满时跳过；超过 2 天服务端仍未确认则判为失败，重新刷；
    - 问卷：`POST /prod/offlineLiveUserAction/mypage` 查 `lookdb === 1` 且有答案的条目，
