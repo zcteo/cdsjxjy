@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         成都市中小学教师继续教育网-线下培训助手
 // @namespace    https://github.com/zcteo
-// @version      1.4.1
+// @version      1.4.2
 // @description  课程自动回放，观看记录页面自动完成问卷；脚本仅供学习与技术交流使用，作者不承担任何责任。更新日期：2026-12-22
 // @author       zcteo.cn@gmail.com
 // @license      AGPL-3.0-only
@@ -588,6 +588,24 @@
         if (json.code !== 200) throw new Error('studentlist 返回: ' + json.msg)
         const arr = json.data || []
         return arr.length ? arr[0] : null
+    }
+
+    // 每门课在服务端要求时长之外额外加的随机余量（5~20 分钟，精确到秒，闭区间共 901 个取值）
+    // 由 classId 做 hash 直接映射，纯函数无需存储：重启、清空进度后余量保持不变
+    const PAD_MIN_SEC = 300 // 5 分钟
+    const PAD_SPAN_SEC = 901 // 300~1200 秒（5~20 分钟）
+    function padSecOf(classId) {
+        let h = 2166136261 // FNV-1a 32 位
+        const s = String(classId || '')
+        for (let i = 0; i < s.length; i++) {
+            h ^= s.charCodeAt(i)
+            h = Math.imul(h, 16777619)
+        }
+        // 一次混淆，避免 GUID 类字符串低位规律导致余量扎堆
+        h ^= h >>> 16
+        h = Math.imul(h, 0x85ebca6b)
+        h ^= h >>> 13
+        return PAD_MIN_SEC + ((h >>> 0) % PAD_SPAN_SEC)
     }
 
     // 完成判定：isnormal===1；或 isnormal!==1 时 watchtime > liveTimeLimit（两者可能为 null）
@@ -1337,13 +1355,15 @@
                         render()
                         continue
                     }
-                    c.targetSec = (Number(status.liveTimeLimit) + 10 - Number(status.watchtime)) * 60
-                    console.log(logpre(), '未完成，目标学习秒数:', c.className, c.targetSec)
+
+                    const padSec = padSecOf(c.classId)
+                    c.targetSec = (Number(status.liveTimeLimit) - Number(status.watchtime)) * 60 + padSec
+                    console.log(logpre(), '未完成，目标学习秒数:', c.className, c.targetSec, '（含随机余量 ' + padSec + ' 秒）')
 
                     // 服务端未确认，但本地已刷满：
                     //   距刷满 < 2 天 → 跳过（等服务端刷新，不重复刷）
                     //   距刷满 ≥ 2 天 → 服务端仍未认，判定刷课失败，重刷
-                    if (ex && (ex.watchedSec || 0) >= ex.targetSec) {
+                    if (ex && (ex.watchedSec || 0) >= c.targetSec) {
                         const age = Date.now() - (ex.watchedAt || 0)
                         if (age < STALE_MS) {
                             c.status = 'skipped'

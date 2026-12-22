@@ -85,7 +85,7 @@
    - 面板「开始」→ `POST /prod/offlinecourse/class/page/playback` 拉课程列表（按刷课门数）；
    - 逐门 `checkPlaybackStatus`：
      - `isnormal === 1` 或 `watchtime > liveTimeLimit` → 视为已完成，跳过；
-     - 否则计算目标秒数：`(liveTimeLimit + 10 - watchtime) * 60`；
+     - 否则计算目标秒数：`(liveTimeLimit - watchtime) * 60 + padSec`，`padSec` 是按 `classId` 做 hash 映射的 5~20 分钟随机余量（300~1200 秒，纯函数不落盘，跨重启稳定）；
      - `studentlist` 取 `recordid` → `GetRecordUrl` 取回放地址 → 入队；
    - `pump()` 按「同时窗口数」用 `window.open(url)` 开播放窗，开窗前先把该课进度写入 GM；
      重开窗口时会重新调 `GetRecordUrl`（长时间挂机后旧地址可能已过期）并 `focus()` 到前台；
