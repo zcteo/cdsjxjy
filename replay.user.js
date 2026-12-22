@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         成都市中小学教师继续教育网-线下培训助手
 // @namespace    https://github.com/zcteo
-// @version      1.3.3
+// @version      1.3.4
 // @description  课程自动回放，观看记录页面自动完成问卷；脚本仅供学习与技术交流使用，作者不承担任何责任。更新日期：2026-12-22
 // @author       zcteo.cn@gmail.com
 // @license      AGPL-3.0-only
@@ -335,11 +335,13 @@
             return false
         }
 
-        const RELOAD_AFTER_STREAK = 12 // 连续 12 个周期（24s）点不起来 → 刷新重试（主窗口 45s 另有关窗重开兜底）
         let clickStreak = 0 // 连续"点了但没播起来"的 tick 数
 
         // 每 WORKER_PROBE_INTERVAL：能拿到 video 时以 video 的 paused 状态为准（按钮显隐只作兜底）；
-        // 未播放 → 点击按钮；连续点击仍不播 → 静音/直接 video.play() → 刷新重试
+        // 未播放 → 点击按钮；连续点击仍不播（clickStreak，每 tick = 2s）：
+        //   clickStreak = 5  → window.focus() + 提示 + video.muted = true（绕过自动播放限制）
+        //   clickStreak = 10 → 直接 video.play()
+        //   clickStreak = 15 → 刷新页面重试（主窗口 45s 另有关窗重开兜底）
         probeTimer = setInterval(() => {
             const e = readEntry()
             if (!e) return // 不是本工具排进度的课，不打扰
@@ -384,7 +386,7 @@
             if (el && btnVisible(el)) {
                 // 连续点击不成功：多半是浏览器自动播放策略（没有用户手势）或窗口在后台/被遮挡。
                 // 先把 video 静音再点击：静音视频的自动播放总是被允许
-                if (clickStreak === 3) {
+                if (clickStreak === 5) {
                     // 后台/最小化时浏览器会节流定时器并可能拦截自动播放，尝试把播放窗口提到前台
                     try {
                         window.focus()
@@ -395,7 +397,7 @@
                         e.data.className
                     )
                 }
-                if (clickStreak >= 3 && v && !v.muted) {
+                if (clickStreak >= 5 && v && !v.muted) {
                     try {
                         v.muted = true
                     } catch (err) { }
@@ -404,7 +406,7 @@
                 el.click()
                 console.log(logpre(), '点击播放(按钮可见):', e.data.className, diag)
                 // 点击仍无效 → 直接调 video.play() 兜底
-                if (clickStreak >= 5 && v && v.paused) forcePlay(v)
+                if (clickStreak >= 10 && v && v.paused) forcePlay(v)
             } else if (v) {
                 // 按钮不可见但 video 确实暂停（播放器状态卡住）→ 直接尝试播放
                 if (clickStreak === 1) {
@@ -415,10 +417,10 @@
                 console.log(logpre(), '未检测到可播放状态，等待下个周期:', e.data.className, diag)
             }
 
-            // 长时间点不起来：刷新重试，避免永远卡在"点击播放"（主窗口另有关窗重开兜底）
-            if (clickStreak >= RELOAD_AFTER_STREAK) {
+            // 连续 15 个周期（30s）点不起来：刷新重试，避免永远卡在"点击播放"（主窗口另有关窗重开兜底）
+            if (clickStreak >= 15) {
                 clickStreak = 0
-                reloadForRetry('连续 ' + RELOAD_AFTER_STREAK + ' 个周期未起播: ' + e.data.className)
+                reloadForRetry('连续 15 个周期（30s）未起播: ' + e.data.className)
             }
         }, WORKER_PROBE_INTERVAL)
 
