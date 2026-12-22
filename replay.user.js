@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         成都市中小学教师继续教育网-线下培训助手
 // @namespace    https://github.com/zcteo
-// @version      1.3.4
+// @version      1.3.5
 // @description  课程自动回放，观看记录页面自动完成问卷；脚本仅供学习与技术交流使用，作者不承担任何责任。更新日期：2026-12-22
 // @author       zcteo.cn@gmail.com
 // @license      AGPL-3.0-only
@@ -26,7 +26,7 @@
     const KEEPALIVE_INTERVAL = 600000 // 10min，定时请求列表接口防止 token 失效
     const WORKER_PROBE_INTERVAL = 2000 // 播放窗口探测播放按钮（兼计时步长）；主面板刷新 + 窗口监控同频
     const STALL_MS = 60000 // 已起播窗口超过 60s 未推进 watchedSec，判定 worker 卡死，关窗重开
-    const START_TIMEOUT_MS = 45000 // 开窗后超过 45s 仍未起播（watchedSec 无增长），判定起播失败，关窗重开
+    const START_TIMEOUT_MS = 75000 // 开窗后超过 75s 仍未起播（watchedSec 无增长），判定起播失败，关窗重开（够 worker 走完两轮 30s 刷新）
     const MAX_START_RETRIES = 3 // 起播失败/卡死最多重开次数，超过则记为错误、继续后面的课程
 
     // 问卷答案库：key 为 queId，value 为固定的 recordList（提交时仅 projectId 改为对应 classId）
@@ -341,7 +341,7 @@
         // 未播放 → 点击按钮；连续点击仍不播（clickStreak，每 tick = 2s）：
         //   clickStreak = 5  → window.focus() + 提示 + video.muted = true（绕过自动播放限制）
         //   clickStreak = 10 → 直接 video.play()
-        //   clickStreak = 15 → 刷新页面重试（主窗口 45s 另有关窗重开兜底）
+        //   clickStreak = 15 → 刷新页面重试（主窗口 75s 另有关窗重开兜底）
         probeTimer = setInterval(() => {
             const e = readEntry()
             if (!e) return // 不是本工具排进度的课，不打扰
