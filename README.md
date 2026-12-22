@@ -29,15 +29,16 @@
 
 - 匹配站点：`https://www.cdsjxjy.cn/*`、`https://view.csslcloud.net/*`
 - 功能：
-  - 「课程回放」页右上角显示控制面板，可设置**刷课门数**与**同时窗口数**，点击「开始」后自动逐门刷课；
+  - 「课程回放」页右上角显示控制面板，可设置**刷课门数**、**同时窗口数**与**起播重试步进**，点击「开始」后自动逐门刷课；
+    面板说明：默认并发推荐 3；如果网络环境较差，请调小并发数并增大「起播重试步进」；
   - 自动跳过服务端已完成/本地已刷满的课程；
   - 播放窗口自动点击播放，按视频真实进度（`video.currentTime` 增量，单次最多 90s）累计已观看时长，达到目标时长自动关窗、开下一门；
-  - 起播失败自愈：连续点击未起播时按 5 / 10 / 15 个周期（10 / 20 / 30 秒）逐级把视频静音（绕过浏览器自动播放限制）、
-    直接调用 `video.play()`、刷新页面重试；开窗 75 秒仍未起播则关窗重开（每门最多 3 次，之后记为错误并继续下一门，不再卡死队列）；
+  - 起播失败自愈：连续点击未起播时按 `CLICK_STREAK_STEP`（起播重试步进，默认 3，面板可配置）的 1× / 2× / 3× 个周期（默认 3 / 6 / 9 个周期，即 6 / 12 / 18 秒）逐级把视频静音（绕过浏览器自动播放限制）、
+    直接调用 `video.play()`、刷新页面重试；开窗 75 秒（`WORKER_RELOAD_MS * 4 + 3000`，随 `CLICK_STREAK_STEP` 动态计算）仍未起播则关窗重开（每门最多 3 次，之后记为错误并继续下一门，不再卡死队列）；
   - 播放窗口持有 Screen Wake Lock，运行期间阻止自动息屏（页面需保持可见，切后台/最小化会释放）；
   - 内置卡死检测（未起播 75 秒 / 已起播 180 秒未推进自动关窗重开）、token 保活（每 10 分钟发一次请求）和本地进度持久化；
   - 「观看记录」页提供「一键完成问卷」面板，自动查询并批量提交固定答案。
-- 依赖/授权：`GM_xmlhttpRequest`、`GM_setValue`、`GM_getValue`、`@connect www.cdsjxjy.cn`
+- 依赖/授权：`GM_xmlhttpRequest`、`GM_setValue`、`GM_getValue`、`GM_info`、`@connect www.cdsjxjy.cn`
 - 注意：问卷答案目前仅适配 `ad1a2087-a431-422f-a6cc-e28a8cb0dde8` 这一份问卷；新增问卷需按 `QUESTIONNAIRE_ANSWERS` 的结构补充。
 
 ## 实现原理
@@ -85,7 +86,7 @@
      - `studentlist` 取 `recordid` → `GetRecordUrl` 取回放地址 → 入队；
    - `pump()` 按「同时窗口数」用 `window.open(url)` 开播放窗，开窗前先把该课进度写入 GM；
      重开窗口时会重新调 `GetRecordUrl`（长时间挂机后旧地址可能已过期）并 `focus()` 到前台；
-   - `monitorTick()`（每 2 秒）：`watchedSec` 增长即确认起播；开窗 75 秒未起播、或已起播 180 秒不推进则关窗重开
+   - `monitorTick()`（每 2 秒）：`watchedSec` 增长即确认起播；开窗 75 秒（动态计算：4 轮刷新 + 3s）未起播、或已起播 180 秒不推进则关窗重开
      （每门最多重开 3 次，超过记为错误并继续后面的课程）；达到目标时长关窗并标记完成；
    - 全部完成/出错后 `finishRun()` 清理定时器与窗口。
 
@@ -94,9 +95,10 @@
      `.iconfont.iconbofang` 播放按钮的显隐：
      - 正在播放 → 按 `video.currentTime` 的真实增量（`min(ΔcurrentTime, Δ墙钟)`，单次上限 90s）累加 `watchedSec` 并写回 GM（`watchedAt` 记录最后推进时间）；这样后台 tab 的定时器被节流到 1 分钟一次也不会少算；
      - 未播放 → 点击播放按钮；连续点击仍不播时按 `clickStreak`（每个 tick = 2 秒）阶梯自愈：
-       - `clickStreak = 5`（10 秒）→ `window.focus()` + console 提示，并把 `<video>` 静音（静音视频的自动播放不受用户手势限制）；
-       - `clickStreak = 10`（20 秒）→ 直接调 `video.play()`；
-       - `clickStreak = 15`（30 秒）→ 刷新页面重试（每窗口最多 5 次，防无限刷新；主窗口 75 秒另有关窗重开兜底）；
+       - `clickStreak = CLICK_STREAK_STEP`（默认 3 个周期，6 秒）→ `window.focus()` + console 提示，并把 `<video>` 静音（静音视频的自动播放不受用户手势限制）；
+       - `clickStreak = CLICK_STREAK_STEP * 2`（默认 6 个周期，12 秒）→ 直接调 `video.play()`；
+       - `clickStreak = CLICK_STREAK_STEP * 3`（默认 9 个周期，18 秒）→ 刷新页面重试（每窗口最多 5 次，防无限刷新；主窗口 75 秒另有关窗重开兜底）；
+       - 常量 `CLICK_STREAK_STEP` 由主窗口面板的「起播重试步进」配置（存 GM `settings.clickStep`），默认 3；
      - 3 秒宽限期仍找不到按钮/视频 → 刷新页面重试。
    - 防息屏：申请 `navigator.wakeLock.request('screen')`，每 2 秒 tick 幂等补申请，
      监听 `visibilitychange` 回前台重申请，刷满/停止时释放；浏览器不支持或申请失败只打日志，不影响刷课。

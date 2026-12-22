@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         成都市中小学教师继续教育网-线下培训助手
 // @namespace    https://github.com/zcteo
-// @version      1.3.5
+// @version      1.3.6
 // @description  课程自动回放，观看记录页面自动完成问卷；脚本仅供学习与技术交流使用，作者不承担任何责任。更新日期：2026-12-22
 // @author       zcteo.cn@gmail.com
 // @license      AGPL-3.0-only
@@ -10,6 +10,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_info
 // @connect      www.cdsjxjy.cn
 // @run-at       document-idle
 // ==/UserScript==
@@ -23,11 +24,25 @@
 ; (function () {
     'use strict'
     const COURSE_LEVEL_ID = '7CE980E9-FDC1-45DC-9033-D9D12E7EA432' // 全学段
+    const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '' // 油猴读取 @version
     const KEEPALIVE_INTERVAL = 600000 // 10min，定时请求列表接口防止 token 失效
     const WORKER_PROBE_INTERVAL = 2000 // 播放窗口探测播放按钮（兼计时步长）；主面板刷新 + 窗口监控同频
+    const DEFAULT_CLICK_STREAK_STEP = 3 // 起播重试步进默认值（每步 1 tick = 2s）：step 静音 / step*2 video.play() / step*3 刷新
     const STALL_MS = 180000 // 已起播窗口超过 180s 未推进 watchedSec，判定 worker 卡死，关窗重开（避开后台 tab 1 分钟一次的定时器节流）
-    const START_TIMEOUT_MS = 75000 // 开窗后超过 75s 仍未起播（watchedSec 无增长），判定起播失败，关窗重开（够 worker 走完两轮 30s 刷新）
     const MAX_START_RETRIES = 3 // 起播失败/卡死最多重开次数，超过则记为错误、继续后面的课程
+
+    // 起播重试步进（CLICK_STREAK_STEP）：主窗口面板可配置，存 GM settings.clickStep，默认 3
+    // worker 每轮自刷新 = step * 3 tick；主窗口起播超时 = 4 轮刷新 + 3s 缓冲（默认 18s*4+3s = 75s）
+    function getClickStreakStep() {
+        const v = parseInt(getSettings().clickStep, 10)
+        return v > 0 ? v : DEFAULT_CLICK_STREAK_STEP
+    }
+    function getWorkerReloadMs(step) {
+        return (step || getClickStreakStep()) * 3 * WORKER_PROBE_INTERVAL
+    }
+    function getStartTimeoutMs() {
+        return getWorkerReloadMs() * 4 + 3000
+    }
 
     // 问卷答案库：key 为 queId，value 为固定的 recordList（提交时仅 projectId 改为对应 classId）
     // 新增其他问卷时，按同样结构追加一条即可
@@ -335,6 +350,7 @@
             return false
         }
 
+        const CLICK_STREAK_STEP = getClickStreakStep() // 起播重试步进（主窗口面板可配置，默认 3）
         let clickStreak = 0 // 连续"点了但没播起来"的 tick 数
 
         // 计时状态：按 video.currentTime 的真实增量累计，后台 tab 被节流（1 分钟一次 tick）也不会少算
@@ -342,10 +358,10 @@
         let lastCountAt = 0 // 上次计时时刻（毫秒）
 
         // 每 WORKER_PROBE_INTERVAL：能拿到 video 时以 video 的 paused 状态为准（按钮显隐只作兜底）；
-        // 未播放 → 点击按钮；连续点击仍不播（clickStreak，每 tick = 2s）：
-        //   clickStreak = 5  → window.focus() + 提示 + video.muted = true（绕过自动播放限制）
-        //   clickStreak = 10 → 直接 video.play()
-        //   clickStreak = 15 → 刷新页面重试（主窗口 75s 另有关窗重开兜底）
+        // 未播放 → 点击按钮；连续点击仍不播（每 tick = 2s，按 CLICK_STREAK_STEP 步进）：
+        //   clickStreak = CLICK_STREAK_STEP     → window.focus() + 提示 + video.muted = true（绕过自动播放限制）
+        //   clickStreak = CLICK_STREAK_STEP * 2 → 直接 video.play()
+        //   clickStreak = CLICK_STREAK_STEP * 3 → 刷新页面重试（主窗口起播超时另有关窗重开兜底）
         probeTimer = setInterval(() => {
             const e = readEntry()
             if (!e) return // 不是本工具排进度的课，不打扰
@@ -408,7 +424,7 @@
             if (el && btnVisible(el)) {
                 // 连续点击不成功：多半是浏览器自动播放策略（没有用户手势）或窗口在后台/被遮挡。
                 // 先把 video 静音再点击：静音视频的自动播放总是被允许
-                if (clickStreak === 5) {
+                if (clickStreak === CLICK_STREAK_STEP) {
                     // 后台/最小化时浏览器会节流定时器并可能拦截自动播放，尝试把播放窗口提到前台
                     try {
                         window.focus()
@@ -419,7 +435,7 @@
                         e.data.className
                     )
                 }
-                if (clickStreak >= 5 && v && !v.muted) {
+                if (clickStreak >= CLICK_STREAK_STEP && v && !v.muted) {
                     try {
                         v.muted = true
                     } catch (err) { }
@@ -428,7 +444,7 @@
                 el.click()
                 console.log(logpre(), '点击播放(按钮可见):', e.data.className, diag)
                 // 点击仍无效 → 直接调 video.play() 兜底
-                if (clickStreak >= 10 && v && v.paused) forcePlay(v)
+                if (clickStreak >= CLICK_STREAK_STEP * 2 && v && v.paused) forcePlay(v)
             } else if (v) {
                 // 按钮不可见但 video 确实暂停（播放器状态卡住）→ 直接尝试播放
                 if (clickStreak === 1) {
@@ -439,14 +455,14 @@
                 console.log(logpre(), '未检测到可播放状态，等待下个周期:', e.data.className, diag)
             }
 
-            // 连续 15 个周期（30s）点不起来：刷新重试，避免永远卡在"点击播放"（主窗口另有关窗重开兜底）
-            if (clickStreak >= 15) {
+            // 连续 CLICK_STREAK_STEP * 3 个周期仍点不起来：刷新重试，避免永远卡在"点击播放"（主窗口另有关窗重开兜底）
+            if (clickStreak >= CLICK_STREAK_STEP * 3) {
                 clickStreak = 0
-                reloadForRetry('连续 15 个周期（30s）未起播: ' + e.data.className)
+                reloadForRetry('连续 ' + CLICK_STREAK_STEP * 3 + ' 个周期（' + CLICK_STREAK_STEP * 3 * 2 + 's）未起播: ' + e.data.className)
             }
         }, WORKER_PROBE_INTERVAL)
 
-        console.log(logpre(), 'worker 已加载, recordid=' + recordid)
+        console.log(logpre(), 'worker 已加载' + (SCRIPT_VERSION ? ' v' + SCRIPT_VERSION : ''), ', recordid=' + recordid)
     }
 
     // ==================================================================
@@ -582,12 +598,19 @@
             'display:flex;justify-content:space-between;align-items:center;cursor:move" id="ph_head">' +
             '<b>课程回放；刷课过程中请勿刷新页面，并允许本站弹窗</b><span id="ph_close" style="cursor:pointer">✕</span></div>' +
             '<div style="padding:10px">' +
-            '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px">' +
             '刷课门数 <input id="ph_count" type="number" value="10" min="1" style="width:60px" />' +
-            '同时窗口数 <input id="ph_conc" type="number" value="1" min="1" style="width:55px" />' +
+            '同时窗口数 <input id="ph_conc" type="number" value="3" min="1" style="width:55px" />' +
+            '起播重试步进 <input id="ph_step" type="number" value="3" min="1" style="width:50px" />' +
+            '</div>' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
             '<button id="ph_start" style="cursor:pointer">开始</button>' +
             '<button id="ph_stop" style="cursor:pointer" disabled>停止</button>' +
             '<button id="ph_clear" style="cursor:pointer">清除进度</button>' +
+            '</div>' +
+            '<div id="ph_hint" style="margin-bottom:6px;color:#888;line-height:1.5">' +
+            '默认并发推荐 3；如果网络环境较差，请调小并发数并增大「起播重试步进」。' +
+            '（步进单位 2 秒：连续点不起来时，第 1×步进自动静音、2×步进直调 video.play()、3×步进刷新页面）' +
             '</div>' +
             '<div id="ph_status" style="margin-bottom:6px;color:#888">等待开始…</div>' +
             '<table style="width:100%;border-collapse:collapse">' +
@@ -602,10 +625,11 @@
         tbody = panel.querySelector('#ph_tbody')
         statusEl = panel.querySelector('#ph_status')
 
-        // 恢复上次保存的刷课门数、同时窗口数
+        // 恢复上次保存的刷课门数、同时窗口数、起播重试步进
         const savedSettings = getSettings()
         if (savedSettings.count != null) panel.querySelector('#ph_count').value = savedSettings.count
         if (savedSettings.conc != null) panel.querySelector('#ph_conc').value = savedSettings.conc
+        if (savedSettings.clickStep != null) panel.querySelector('#ph_step').value = savedSettings.clickStep
 
         panel.querySelector('#ph_close').onclick = () => {
             panelClosedHash = location.hash
@@ -886,7 +910,8 @@
     // ---------- 主流程 ----------
     let started = false
     let stopped = false
-    let concurrency = 1 // 同时打开的播放窗口数（pump/monitorTick 共用，需在模块作用域）
+    let concurrency = 3 // 同时打开的播放窗口数（pump/monitorTick 共用，需在模块作用域），默认 3
+    let startTimeoutMs = getStartTimeoutMs() // 主窗口起播超时（ms），onStart 时按「起播重试步进」重新计算
     let renderTimer = null
     let monitorTimer = null
     let keepaliveTimer = null // 每 10min 请求一次列表接口，防止 token 失效
@@ -898,12 +923,14 @@
         }
         stopped = false
         const totalCount = parseInt(panel.querySelector('#ph_count').value.trim(), 10)
-        concurrency = parseInt(panel.querySelector('#ph_conc').value.trim(), 10) || 1
+        concurrency = parseInt(panel.querySelector('#ph_conc').value.trim(), 10) || 3
+        const clickStep = parseInt(panel.querySelector('#ph_step').value.trim(), 10) || DEFAULT_CLICK_STREAK_STEP
         if (!totalCount) {
             alert('请填写刷课门数')
             return
         }
-        saveSettings({ count: totalCount, conc: concurrency })
+        saveSettings({ count: totalCount, conc: concurrency, clickStep })
+        startTimeoutMs = getWorkerReloadMs(clickStep) * 4 + 3000
 
         started = true
         panel.querySelector('#ph_start').disabled = true
@@ -1111,10 +1138,10 @@
                 closed = true
             }
 
-            // 起播超时：窗口仍开着，但开窗后 START_TIMEOUT_MS 内 watchedSec 一直没增长
+            // 起播超时：窗口仍开着，但开窗后 startTimeoutMs 内 watchedSec 一直没增长
             // （worker 反复"点击播放"却起不来，或进度里找不到记录）→ 关窗重开。
             // 没有这段的话 pendingStart 会一直为 true，pump 永远不开下一门，整个队列卡死。
-            if (!closed && !a.started && Date.now() - a.openedAt > START_TIMEOUT_MS) {
+            if (!closed && !a.started && Date.now() - a.openedAt > startTimeoutMs) {
                 try {
                     a.win.close()
                 } catch (e) { }
@@ -1130,7 +1157,7 @@
                     console.log(
                         logpre(),
                         '起播超时',
-                        START_TIMEOUT_MS / 1000,
+                        startTimeoutMs / 1000,
                         's，关窗重开(' + c.retries + '/' + MAX_START_RETRIES + '):',
                         c.className
                     )
@@ -1243,7 +1270,7 @@
 
     function init() {
         if (document.getElementById('ph_tbody')) return
-        console.log(logpre(), '脚本已加载 @', location.href)
+        console.log(logpre(), '脚本已加载' + (SCRIPT_VERSION ? ' v' + SCRIPT_VERSION : ''), '@', location.href)
         buildUI()
         buildSurveyPanel()
         window.addEventListener('hashchange', applyRouteVisibility)
