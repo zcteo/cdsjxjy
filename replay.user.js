@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         成都市中小学教师继续教育网-线下培训助手
 // @namespace    https://github.com/zcteo
-// @version      1.3.4
+// @version      1.3.5
 // @description  课程自动回放，观看记录页面自动完成问卷；脚本仅供学习与技术交流使用，作者不承担任何责任。更新日期：2026-12-22
 // @author       zcteo.cn@gmail.com
 // @license      AGPL-3.0-only
@@ -25,7 +25,7 @@
     const COURSE_LEVEL_ID = '7CE980E9-FDC1-45DC-9033-D9D12E7EA432' // 全学段
     const KEEPALIVE_INTERVAL = 600000 // 10min，定时请求列表接口防止 token 失效
     const WORKER_PROBE_INTERVAL = 2000 // 播放窗口探测播放按钮（兼计时步长）；主面板刷新 + 窗口监控同频
-    const STALL_MS = 60000 // 已起播窗口超过 60s 未推进 watchedSec，判定 worker 卡死，关窗重开
+    const STALL_MS = 180000 // 已起播窗口超过 180s 未推进 watchedSec，判定 worker 卡死，关窗重开（避开后台 tab 1 分钟一次的定时器节流）
     const START_TIMEOUT_MS = 75000 // 开窗后超过 75s 仍未起播（watchedSec 无增长），判定起播失败，关窗重开（够 worker 走完两轮 30s 刷新）
     const MAX_START_RETRIES = 3 // 起播失败/卡死最多重开次数，超过则记为错误、继续后面的课程
 
@@ -319,11 +319,11 @@
             location.reload()
         }
 
-        function addWatched(e) {
+        function addWatched(e, delta) {
             const p = getProgress()
             const d = p[e.classId]
             if (d && d.watchedSec < d.targetSec) {
-                d.watchedSec = (d.watchedSec || 0) + WORKER_PROBE_INTERVAL / 1000
+                d.watchedSec = (d.watchedSec || 0) + delta
                 d.watchedAt = Date.now()
                 p[e.classId] = d
                 saveProgress(p)
@@ -336,6 +336,10 @@
         }
 
         let clickStreak = 0 // 连续"点了但没播起来"的 tick 数
+
+        // 计时状态：按 video.currentTime 的真实增量累计，后台 tab 被节流（1 分钟一次 tick）也不会少算
+        let lastCT = null // 上次 tick 时的 video.currentTime
+        let lastCountAt = 0 // 上次计时时刻（毫秒）
 
         // 每 WORKER_PROBE_INTERVAL：能拿到 video 时以 video 的 paused 状态为准（按钮显隐只作兜底）；
         // 未播放 → 点击按钮；连续点击仍不播（clickStreak，每 tick = 2s）：
@@ -358,11 +362,29 @@
 
             if (playing) {
                 clickStreak = 0
-                addWatched(e)
+                const now = Date.now()
+                let delta = 0
+                if (v) {
+                    const ct = Number(v.currentTime) || 0 // 防 NaN
+                    if (lastCT != null && lastCountAt > 0) {
+                        const ctDelta = ct - lastCT // 真实播放进度增量
+                        const wallDelta = (now - lastCountAt) / 1000 // 实际经过时间
+                        delta = Math.max(0, Math.min(ctDelta, wallDelta)) // 防拖进度条/倍速多计
+                    }
+                    lastCT = ct
+                } else if (lastCountAt > 0) {
+                    delta = (now - lastCountAt) / 1000 // 找不到 video 时退回墙钟
+                }
+                delta = Math.min(delta, 90) // 单次最多补 90s，防系统休眠唤醒后一次补爆
+                lastCountAt = now
+                if (delta > 0) addWatched(e, delta)
                 return
             }
 
-            // 未在播放
+            // 未在播放：清空计时基线，暂停时间不计
+            lastCT = null
+            lastCountAt = 0
+
             if (!el && !v) {
                 // 按钮与视频都还没渲染：宽限期内等 SDK 初始化，超过则刷新重试
                 console.log(logpre(), '按钮未渲染, 等待SDK:', e.data.className)
