@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         成都市中小学教师继续教育网-线下培训助手
 // @namespace    https://github.com/zcteo
-// @version      1.3.2
-// @description  课程自动回放，观看记录页面自动完成问卷；脚本仅供学习与技术交流使用，作者不承担任何责任。更新日期：2026-12-21
+// @version      1.3.3
+// @description  课程自动回放，观看记录页面自动完成问卷；脚本仅供学习与技术交流使用，作者不承担任何责任。更新日期：2026-12-22
 // @author       zcteo.cn@gmail.com
 // @license      AGPL-3.0-only
 // @match        https://www.cdsjxjy.cn/*
@@ -26,6 +26,8 @@
     const KEEPALIVE_INTERVAL = 600000 // 10min，定时请求列表接口防止 token 失效
     const WORKER_PROBE_INTERVAL = 2000 // 播放窗口探测播放按钮（兼计时步长）；主面板刷新 + 窗口监控同频
     const STALL_MS = 60000 // 已起播窗口超过 60s 未推进 watchedSec，判定 worker 卡死，关窗重开
+    const START_TIMEOUT_MS = 45000 // 开窗后超过 45s 仍未起播（watchedSec 无增长），判定起播失败，关窗重开
+    const MAX_START_RETRIES = 3 // 起播失败/卡死最多重开次数，超过则记为错误、继续后面的课程
 
     // 问卷答案库：key 为 queId，value 为固定的 recordList（提交时仅 projectId 改为对应 classId）
     // 新增其他问卷时，按同样结构追加一条即可
@@ -258,8 +260,86 @@
             return !!el && window.getComputedStyle(el).display !== 'none'
         }
 
-        // 每 WORKER_PROBE_INTERVAL：拿不到按钮且超宽限期 → 刷新重试；
-        // 按钮可见 → 点击；按钮已隐藏(正在播) → 累加 watchedSec。
+        // 找页面中的 video（顶层 + 同源 iframe）。播放器在 iframe 里也能拿到；
+        // 拿不到（跨域 iframe / 非 video 渲染）返回 null，退回按钮显隐判断。
+        function findVideo() {
+            const all = []
+            const collect = (doc) => {
+                if (!doc) return
+                try {
+                    const vs = doc.querySelectorAll('video')
+                    for (let i = 0; i < vs.length; i++) all.push(vs[i])
+                    const fs = doc.querySelectorAll('iframe')
+                    for (let i = 0; i < fs.length; i++) {
+                        let d = null
+                        try {
+                            d = fs[i].contentDocument
+                        } catch (err) { }
+                        if (d) collect(d)
+                    }
+                } catch (err) { }
+            }
+            collect(document)
+            if (!all.length) return null
+            for (const v of all) {
+                if (!v.paused && !v.ended) return v // 优先取正在播放的
+            }
+            return all[0]
+        }
+
+        // 兜底播放：先静音（Chrome 对静音视频总是允许自动播放，不受用户手势限制），再直接调 video.play()
+        function forcePlay(v) {
+            if (!v) return
+            try {
+                if (!v.muted) v.muted = true
+                const pr = v.play()
+                if (pr && typeof pr.catch === 'function') {
+                    pr.catch((err) => console.warn(logpre(), '直接 video.play() 被拒:', (err && err.message) || err))
+                }
+            } catch (err) {
+                console.warn(logpre(), '直接 video.play() 异常:', (err && err.message) || err)
+            }
+        }
+
+        // 刷新重试：给卡死的播放器一次重新初始化的机会；次数受限，避免无限刷新
+        const RELOAD_KEY = 'cdsjxjy_worker_reload'
+        function reloadForRetry(reason) {
+            let n = 0
+            try {
+                n = Number(sessionStorage.getItem(RELOAD_KEY) || '0') || 0
+            } catch (err) { }
+            if (n >= 5) {
+                console.warn(logpre(), '刷新重试已达上限，等待主窗口关窗重开:', reason)
+                return
+            }
+            try {
+                sessionStorage.setItem(RELOAD_KEY, String(n + 1))
+            } catch (err) { }
+            console.log(logpre(), '刷新页面重试:', reason)
+            location.reload()
+        }
+
+        function addWatched(e) {
+            const p = getProgress()
+            const d = p[e.classId]
+            if (d && d.watchedSec < d.targetSec) {
+                d.watchedSec = (d.watchedSec || 0) + WORKER_PROBE_INTERVAL / 1000
+                d.watchedAt = Date.now()
+                p[e.classId] = d
+                saveProgress(p)
+            }
+            if (d && d.watchedSec >= d.targetSec) {
+                stopAll()
+                return true
+            }
+            return false
+        }
+
+        const RELOAD_AFTER_STREAK = 12 // 连续 12 个周期（24s）点不起来 → 刷新重试（主窗口 45s 另有关窗重开兜底）
+        let clickStreak = 0 // 连续"点了但没播起来"的 tick 数
+
+        // 每 WORKER_PROBE_INTERVAL：能拿到 video 时以 video 的 paused 状态为准（按钮显隐只作兜底）；
+        // 未播放 → 点击按钮；连续点击仍不播 → 静音/直接 video.play() → 刷新重试
         probeTimer = setInterval(() => {
             const e = readEntry()
             if (!e) return // 不是本工具排进度的课，不打扰
@@ -268,36 +348,78 @@
                 return
             } // 已刷满
             acquireWakeLock() // 确认接管后申请防息屏（幂等：仅在页面可见且未持有锁时发起）
+
             const el = playBtn()
-            if (!el) {
-                // 按钮未渲染：宽限期内等 SDK 初始化，超过则判定登录失败、刷新重试
+            const v = findVideo()
+            // 真正在播放：有 video 看 video.paused；没有 video 退回按钮显隐
+            const playing = v ? !v.paused && !v.ended : !!el && !btnVisible(el)
+
+            if (playing) {
+                clickStreak = 0
+                addWatched(e)
+                return
+            }
+
+            // 未在播放
+            if (!el && !v) {
+                // 按钮与视频都还没渲染：宽限期内等 SDK 初始化，超过则刷新重试
                 console.log(logpre(), '按钮未渲染, 等待SDK:', e.data.className)
                 if (Date.now() - loadTs > RELOAD_GRACE) {
-                    console.log(logpre(), '超宽限期仍未渲染, 刷新页面:', e.data.className)
-                    location.reload()
+                    reloadForRetry('超宽限期仍未渲染: ' + e.data.className)
                 }
                 return
             }
-            if (btnVisible(el)) {
+
+            clickStreak++
+            // 诊断信息：前台窗口也不等于有"用户手势"，Chrome 自动播放策略看的是 userActivation
+            const ua = navigator.userActivation
+            const diag =
+                'vis=' +
+                document.visibilityState +
+                ' focus=' +
+                document.hasFocus() +
+                (ua ? ' active=' + ua.isActive + ' everActive=' + ua.hasBeenActive : '') +
+                (v ? ' paused=' + v.paused + ' muted=' + v.muted + ' ready=' + v.readyState : ' no-video')
+
+            if (el && btnVisible(el)) {
+                // 连续点击不成功：多半是浏览器自动播放策略（没有用户手势）或窗口在后台/被遮挡。
+                // 先把 video 静音再点击：静音视频的自动播放总是被允许
+                if (clickStreak === 3) {
+                    // 后台/最小化时浏览器会节流定时器并可能拦截自动播放，尝试把播放窗口提到前台
+                    try {
+                        window.focus()
+                    } catch (err) { }
+                    console.warn(
+                        logpre(),
+                        '连续点击未起播：若浏览器拦截了自动播放，可在站点设置里把本页「声音」改为允许，或保持播放窗口在前台:',
+                        e.data.className
+                    )
+                }
+                if (clickStreak >= 3 && v && !v.muted) {
+                    try {
+                        v.muted = true
+                    } catch (err) { }
+                    console.log(logpre(), '连续点击未起播，已静音视频以绕过自动播放限制:', e.data.className)
+                }
                 el.click()
-                console.log(logpre(), '点击播放(按钮可见):', e.data.className)
+                console.log(logpre(), '点击播放(按钮可见):', e.data.className, diag)
+                // 点击仍无效 → 直接调 video.play() 兜底
+                if (clickStreak >= 5 && v && v.paused) forcePlay(v)
+            } else if (v) {
+                // 按钮不可见但 video 确实暂停（播放器状态卡住）→ 直接尝试播放
+                if (clickStreak === 1) {
+                    console.log(logpre(), '播放器状态异常(按钮隐藏但 video 暂停)，尝试直接播放:', e.data.className, diag)
+                }
+                forcePlay(v)
             } else {
-                // 按钮已隐藏 = 正在播放，累加 watchedSec（与探测同频）
-                const p = getProgress()
-                const d = p[e.classId]
-                if (d && d.watchedSec < d.targetSec) {
-                    d.watchedSec = (d.watchedSec || 0) + WORKER_PROBE_INTERVAL / 1000
-                    d.watchedAt = Date.now()
-                    p[e.classId] = d
-                    saveProgress(p)
-                }
-                // 已刷满
-                if (d && d.watchedSec >= d.targetSec) {
-                    stopAll()
-                    return
-                }
+                console.log(logpre(), '未检测到可播放状态，等待下个周期:', e.data.className, diag)
             }
-            // 按钮仍可见会在下个 tick 继续点击，直到播放成功按钮隐藏
+
+            // 长时间点不起来：刷新重试，避免永远卡在"点击播放"（主窗口另有关窗重开兜底）
+            if (clickStreak >= RELOAD_AFTER_STREAK) {
+                clickStreak = 0
+                reloadForRetry('连续 ' + RELOAD_AFTER_STREAK + ' 个周期未起播: ' + e.data.className)
+            }
         }, WORKER_PROBE_INTERVAL)
 
         console.log(logpre(), 'worker 已加载, recordid=' + recordid)
@@ -788,6 +910,7 @@
                     url: null,
                     error: null,
                     note: null,
+                    retries: 0,
                 })
             }
             render()
@@ -865,39 +988,73 @@
 
     // 按并发数从队列开窗；开窗前先把进度写入 GM，供 worker 接管
     // 串行起播：同一时间只允许一个"已开但未确认起播"的窗口，避免多窗口初始化竞争
-    function pump() {
-        if (stopped) return
-        // 已有窗口尚未起播时，等它起播再开下一个
+    let pumpBusy = false // pump 里有异步取地址，防止重入/提前判定全部完成
+    async function pump() {
+        if (stopped || pumpBusy) return
+        // 已有窗口尚未起播时，等它起播（或由 monitorTick 的起播超时关掉）
         const pendingStart = active.some((a) => !a.started)
         if (pendingStart) return
-        while (!stopped && active.length < concurrency && queue.length) {
-            const c = queue.shift()
-            const p = getProgress()
-            p[c.classId] = {
-                className: c.className,
-                recordid: c.recordid,
-                watchedSec: c.watchedSec || 0,
-                targetSec: c.targetSec,
-            }
-            saveProgress(p)
+        if (!queue.length || active.length >= concurrency) return
 
-            const win = window.open(c.url)
-            if (!win) {
-                c.status = 'error'
-                c.error = '弹窗被拦截，请允许本站弹窗'
+        pumpBusy = true
+        try {
+            while (!stopped && active.length < concurrency && queue.length) {
+                const c = queue.shift()
+                // 重开的窗口：重新取一次回放地址（长时间挂机后旧地址可能已过期）
+                if (c.retries > 0) {
+                    try {
+                        const fresh = await fetchRecordUrl(c.recordid)
+                        if (fresh) c.url = fresh
+                    } catch (err) {
+                        console.warn(logpre(), '重开前刷新回放地址失败:', c.className, (err && err.message) || err)
+                    }
+                    if (stopped) return
+                }
+                const p = getProgress()
+                p[c.classId] = {
+                    className: c.className,
+                    recordid: c.recordid,
+                    watchedSec: c.watchedSec || 0,
+                    targetSec: c.targetSec,
+                }
+                saveProgress(p)
+
+                const win = window.open(c.url)
+                if (!win) {
+                    c.status = 'error'
+                    c.error = '弹窗被拦截，请允许本站弹窗'
+                    render()
+                    continue // 继续尝试下一门
+                }
+                if (c.retries > 0) {
+                    // 重开时把窗口带到前台，避免后台/被遮挡状态下自动播放被拦
+                    try {
+                        win.focus()
+                    } catch (e) { }
+                }
+                active.push({
+                    win,
+                    classId: c.classId,
+                    startWatchedSec: c.watchedSec || 0, // 起播判定基线
+                    lastWatchedSec: c.watchedSec || 0, // 上次观察到的 watchedSec
+                    openedAt: Date.now(), // 开窗时间
+                    lastProgressAt: Date.now(), // 最后一次 watchedSec 增长时间
+                    started: false, // watchedSec 增长后置 true
+                })
+                c.status = 'running'
+                console.log(
+                    logpre(),
+                    '已打开播放窗口:',
+                    c.className,
+                    c.retries > 0 ? '(第 ' + c.retries + ' 次重开)' : ''
+                )
                 render()
-                continue // 继续尝试下一门
+                break // 开一个就停，等它起播（或它已在前台立即起播由 monitorTick 确认后继续）
             }
-            active.push({
-                win,
-                classId: c.classId,
-                startWatchedSec: c.watchedSec || 0, // 起播判定基线
-                started: false, // watchedSec 增长后置 true
-            })
-            c.status = 'running'
-            console.log(logpre(), '已打开播放窗口:', c.className)
-            render()
-            break // 开一个就停，等它起播（或它已在前台立即起播由 monitorTick 确认后继续）
+        } catch (err) {
+            console.error(logpre(), '开窗流程出错:', err)
+        } finally {
+            pumpBusy = false
         }
     }
 
@@ -909,7 +1066,13 @@
             const a = active[i]
             const c = courses.find((x) => x.classId === a.classId)
             const entry = p[a.classId]
-            if (entry) c.watchedSec = entry.watchedSec || 0
+            if (entry && (entry.watchedSec || 0) > (c.watchedSec || 0)) c.watchedSec = entry.watchedSec || 0
+
+            // 记录最后一次进度推进时间（用主窗口自己的时钟，不依赖 worker 写入的 watchedAt）
+            if (c.watchedSec > (a.lastWatchedSec || 0)) {
+                a.lastWatchedSec = c.watchedSec
+                a.lastProgressAt = Date.now()
+            }
 
             // watchedSec 相比开窗时增长 → 确认已起播，允许开下一个窗口
             if (!a.started && c.watchedSec > a.startWatchedSec) {
@@ -924,18 +1087,53 @@
                 closed = true
             }
 
-            // 卡死检测：窗口仍开着、已起播、但 watchedAt 超过 STALL_MS 未推进 → worker 卡死
+            // 起播超时：窗口仍开着，但开窗后 START_TIMEOUT_MS 内 watchedSec 一直没增长
+            // （worker 反复"点击播放"却起不来，或进度里找不到记录）→ 关窗重开。
+            // 没有这段的话 pendingStart 会一直为 true，pump 永远不开下一门，整个队列卡死。
+            if (!closed && !a.started && Date.now() - a.openedAt > START_TIMEOUT_MS) {
+                try {
+                    a.win.close()
+                } catch (e) { }
+                active.splice(i, 1)
+                c.retries = (c.retries || 0) + 1
+                if (c.retries > MAX_START_RETRIES) {
+                    c.status = 'error'
+                    c.error = '起播超时(已重开' + (c.retries - 1) + '次)'
+                    console.log(logpre(), '起播超时且重开次数用尽，跳过该课程:', c.className)
+                } else {
+                    c.status = 'pending'
+                    queue.unshift(c)
+                    console.log(
+                        logpre(),
+                        '起播超时',
+                        START_TIMEOUT_MS / 1000,
+                        's，关窗重开(' + c.retries + '/' + MAX_START_RETRIES + '):',
+                        c.className
+                    )
+                }
+                render()
+                continue
+            }
+
+            // 卡死检测：窗口仍开着、已起播、但超过 STALL_MS 未推进 → worker 卡死
             // 关窗并放回队列头重开（用户手动关窗时 closed 已为 true，不会走到这里）
             if (!closed && a.started && c.watchedSec < c.targetSec) {
-                const stalledFor = Date.now() - ((entry && entry.watchedAt) || Date.now())
+                const stalledFor = Date.now() - (a.lastProgressAt || a.openedAt)
                 if (stalledFor > STALL_MS) {
                     try {
                         a.win.close()
                     } catch (e) { }
                     active.splice(i, 1)
-                    c.status = 'pending'
-                    queue.unshift(c)
-                    console.log(logpre(), 'worker 卡死超', STALL_MS / 1000, 's，关窗重开:', c.className)
+                    c.retries = (c.retries || 0) + 1
+                    if (c.retries > MAX_START_RETRIES) {
+                        c.status = 'error'
+                        c.error = '卡死(已重开' + (c.retries - 1) + '次)'
+                        console.log(logpre(), 'worker 卡死且重开次数用尽，跳过该课程:', c.className)
+                    } else {
+                        c.status = 'pending'
+                        queue.unshift(c)
+                        console.log(logpre(), 'worker 卡死超', STALL_MS / 1000, 's，关窗重开:', c.className)
+                    }
                     render()
                     continue
                 }
@@ -963,9 +1161,9 @@
 
         pump()
 
-        // 队列空、活动窗口空、无排队中课程 → 全部完成
+        // 队列空、活动窗口空、无排队中课程 → 全部完成（pump 正在异步取地址时不算）
         const allDone = courses.every((c) => c.status === 'done' || c.status === 'skipped' || c.status === 'error')
-        if (!stopped && queue.length === 0 && active.length === 0 && allDone) {
+        if (!stopped && !pumpBusy && queue.length === 0 && active.length === 0 && allDone) {
             finishRun('全部刷课完成')
         }
         render()
