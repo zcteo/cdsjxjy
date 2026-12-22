@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         成都市中小学教师继续教育网-线下培训助手
 // @namespace    https://github.com/zcteo
-// @version      1.4.0
+// @version      1.4.1
 // @description  课程自动回放，观看记录页面自动完成问卷；脚本仅供学习与技术交流使用，作者不承担任何责任。更新日期：2026-12-22
 // @author       zcteo.cn@gmail.com
 // @license      AGPL-3.0-only
@@ -10,6 +10,8 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_addValueChangeListener
+// @grant        GM_openInTab
 // @grant        GM_info
 // @grant        unsafeWindow
 // @connect      www.cdsjxjy.cn
@@ -28,22 +30,10 @@
     const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '' // 油猴读取 @version
     const KEEPALIVE_INTERVAL = 600000 // 10min，定时请求列表接口防止 token 失效
     const WORKER_PROBE_INTERVAL = 2000 // 播放窗口探测播放按钮（兼计时步长）；主面板刷新 + 窗口监控同频
-    const DEFAULT_CLICK_STREAK_STEP = 3 // 起播重试步进默认值（每步 1 tick = 2s）：step 静音 / step*2 video.play() / step*3 刷新
+    const MONITOR_FALLBACK_INTERVAL = 30000 // monitorTick 兜底间隔：正常情况下由 GM_addValueChangeListener 事件驱动
+    const START_TIMEOUT_MS = 75000 // 开窗后超过 75s 仍未起播（watchedSec 无增长），判定起播失败，关窗重开
     const STALL_MS = 180000 // 已起播窗口超过 180s 未推进 watchedSec，判定 worker 卡死，关窗重开（避开后台 tab 1 分钟一次的定时器节流）
     const MAX_START_RETRIES = 3 // 起播失败/卡死最多重开次数，超过则记为错误、继续后面的课程
-
-    // 起播重试步进（CLICK_STREAK_STEP）：主窗口面板可配置，存 GM settings.clickStep，默认 3
-    // worker 每轮自刷新 = step * 3 tick；主窗口起播超时 = 4 轮刷新 + 3s 缓冲（默认 18s*4+3s = 75s）
-    function getClickStreakStep() {
-        const v = parseInt(getSettings().clickStep, 10)
-        return v > 0 ? v : DEFAULT_CLICK_STREAK_STEP
-    }
-    function getWorkerReloadMs(step) {
-        return (step || getClickStreakStep()) * 3 * WORKER_PROBE_INTERVAL
-    }
-    function getStartTimeoutMs(step) {
-        return getWorkerReloadMs(step) * 4 + 3000
-    }
 
     // 问卷答案库：key 为 queId，value 为固定的 recordList（提交时仅 projectId 改为对应 classId）
     // 新增其他问卷时，按同样结构追加一条即可
@@ -132,6 +122,62 @@
         return String(s).replace(/[&<>"]/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[m])
     }
 
+    // 声音权限设置页地址（Chrome / Edge），用于引导用户给本站授予「声音/媒体自动播放」权限
+    function getSoundPermissionUrl() {
+        const ua = (navigator && navigator.userAgent) || ''
+        return /Edg\//.test(ua) ? 'edge://settings/content/mediaAutoplay' : 'chrome://settings/content/sound'
+    }
+
+    // 弹窗权限设置页地址（Chrome / Edge），用于引导用户允许主站打开窗口（播放窗口、重新获取回放地址等）
+    function getPopupPermissionUrl() {
+        const ua = (navigator && navigator.userAgent) || ''
+        return /Edg\//.test(ua) ? 'edge://settings/content/popups' : 'chrome://settings/content/popups'
+    }
+
+    // 复制文本到剪贴板（优先 Clipboard API，失败退回 execCommand）
+    function copyTextFallback(text) {
+        return new Promise((resolve, reject) => {
+            try {
+                const ta = document.createElement('textarea')
+                ta.value = text
+                ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0'
+                document.body.appendChild(ta)
+                ta.focus()
+                ta.select()
+                const ok = document.execCommand('copy')
+                ta.remove()
+                ok ? resolve() : reject(new Error('execCommand copy failed'))
+            } catch (err) {
+                reject(err)
+            }
+        })
+    }
+    function copyText(text) {
+        const navs = [navigator]
+        if (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow.navigator) navs.push(unsafeWindow.navigator)
+        for (const n of navs) {
+            if (n && n.clipboard && typeof n.clipboard.writeText === 'function') {
+                try {
+                    return n.clipboard.writeText(text).catch(() => copyTextFallback(text))
+                } catch (err) { }
+            }
+        }
+        return copyTextFallback(text)
+    }
+
+    // 用油猴 API 打开浏览器设置页：GM_openInTab 走扩展的 chrome.tabs.create，
+    // 普通网页自己跳不了 chrome:// / edge:// 这类内部协议。返回 false 表示不可用，调用方退回复制地址。
+    function openSettingsUrl(url) {
+        if (typeof GM_openInTab !== 'function') return false
+        try {
+            GM_openInTab(url, { active: true })
+            return true
+        } catch (err) {
+            console.warn(logpre(), 'GM_openInTab 打开设置页失败:', (err && err.message) || err)
+            return false
+        }
+    }
+
     // ---------- 本地进度（GM 跨域共享）----------
     // progress[classId] = { className, recordid, watchedSec, targetSec, watchedAt }
     // watchedAt：最后一次推进 watchedSec 的时间戳（毫秒，worker 每次累加时写入），用于 2 天安全阀
@@ -145,7 +191,7 @@
         GM_setValue(PROGRESS_KEY, p)
     }
 
-    // ---------- 面板设置持久化（刷课门数、同时窗口数、起播重试步进）----------
+    // ---------- 面板设置持久化（刷课门数、同时窗口数）----------
     const SETTINGS_KEY = 'cdsjxjy_settings'
     function getSettings() {
         return GM_getValue(SETTINGS_KEY, {}) || {}
@@ -164,7 +210,8 @@
     // ==================================================================
     // 播放窗口 worker：仅在 view.csslcloud.net 生效
     // 职责：每 WORKER_PROBE_INTERVAL 检查播放状态（有 video 看 video.paused，否则看播放按钮显隐）：
-    //       在播则按 video.currentTime 增量累加 watchedSec；未播则点击/兜底播放/刷新重试；
+    //       在播则按 video.currentTime 增量累加 watchedSec；未播则点击播放，并在浏览器未放行有声自动播放时
+    //       在页面顶部引导用户授予本站声音权限（不再用静音绕过）；
     //       持有 Screen Wake Lock 阻止自动息屏（仅页面可见时有效）
     // 规则：进度里找不到对应 recordid → 不接管；已刷满 → 停止接管
     // ==================================================================
@@ -304,18 +351,78 @@
             return all[0]
         }
 
-        // 兜底播放：先静音（Chrome 对静音视频总是允许自动播放，不受用户手势限制），再直接调 video.play()
-        function forcePlay(v) {
-            if (!v) return
-            try {
-                if (!v.muted) v.muted = true
-                const pr = v.play()
-                if (pr && typeof pr.catch === 'function') {
-                    pr.catch((err) => console.warn(logpre(), '直接 video.play() 被拒:', (err && err.message) || err))
+        // ---------- 声音权限引导 ----------
+        // 浏览器自动播放策略：没有用户手势时，有声播放会被拒（NotAllowedError）。
+        // 不再用“静音”绕过，改为在播放窗口顶部引导用户到浏览器站点设置里给本站授予「声音」权限。
+        const PERM_TIP_ID = 'cdsjxjy-perm-tip'
+
+        // 查询当前文档的有声自动播放策略（Chrome/Edge 110+ 支持；不支持时返回 null）
+        // 返回值：'allowed' 允许有声自动播放 / 'allowed-muted' 仅允许静音自动播放 / 'disallowed' 不允许自动播放
+        function getAutoplayPolicy() {
+            const navs = [navigator]
+            if (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow.navigator) navs.push(unsafeWindow.navigator)
+            for (const n of navs) {
+                if (n && typeof n.getAutoplayPolicy === 'function') {
+                    try {
+                        return n.getAutoplayPolicy('mediaelement')
+                    } catch (err) { }
                 }
-            } catch (err) {
-                console.warn(logpre(), '直接 video.play() 异常:', (err && err.message) || err)
             }
+            return null
+        }
+
+        function showPermTip() {
+            if (document.getElementById(PERM_TIP_ID)) return
+            if (!document.body) return
+            const tip = document.createElement('div')
+            tip.id = PERM_TIP_ID
+            tip.style.cssText =
+                'position:fixed;left:0;right:0;top:0;z-index:2147483647;padding:10px 14px;box-sizing:border-box;' +
+                'background:#fffbe6;border-bottom:1px solid #ffe58f;color:#874d00;' +
+                'font:13px/1.6 "Microsoft YaHei",Arial,sans-serif;text-align:left;'
+            const text = document.createElement('span')
+            text.textContent =
+                '无法自动起播：请到浏览器站点设置里把本页「声音」权限设为允许' +
+                '（Chrome：设置 → 隐私和安全 → 网站设置 → 更多内容设置 → 声音 → 允许播放声音；' +
+                'Edge：设置 → Cookie 和网站权限 → 媒体自动播放 → 允许），授权后本窗口会自动继续播放。'
+            const btnStyle =
+                'margin-left:8px;padding:1px 8px;border:1px solid #d4b106;border-radius:3px;' +
+                'background:#fff;color:#874d00;cursor:pointer;font-size:12px;'
+            const openBtn = document.createElement('button')
+            openBtn.textContent = '打开设置页'
+            openBtn.style.cssText = btnStyle
+            openBtn.onclick = () => {
+                const url = getSoundPermissionUrl()
+                if (!openSettingsUrl(url)) btn.textContent = '请复制地址：' + url
+            }
+            const btn = document.createElement('button')
+            btn.textContent = '复制设置页地址'
+            btn.style.cssText = btnStyle
+            btn.onclick = () => {
+                const url = getSoundPermissionUrl()
+                copyText(url).then(
+                    () => {
+                        btn.textContent = '已复制'
+                        setTimeout(() => (btn.textContent = '复制设置页地址'), 2000)
+                    },
+                    () => {
+                        btn.textContent = '请手动打开：' + url
+                    }
+                )
+            }
+            tip.appendChild(text)
+            tip.appendChild(openBtn)
+            tip.appendChild(btn)
+            document.body.appendChild(tip)
+            console.warn(
+                logpre(),
+                '浏览器未放行有声自动播放：请在站点设置里允许本页播放声音（Chrome：设置 → 网站设置 → 声音；Edge：媒体自动播放 → 允许），recordid=' + recordid
+            )
+        }
+
+        function hidePermTip() {
+            const tip = document.getElementById(PERM_TIP_ID)
+            if (tip) tip.remove()
         }
 
         // 刷新重试：给卡死的播放器一次重新初始化的机会；次数受限，避免无限刷新
@@ -349,18 +456,14 @@
             if (d.watchedSec >= d.targetSec) stopAll() // 已刷满
         }
 
-        const CLICK_STREAK_STEP = getClickStreakStep() // 起播重试步进（主窗口面板可配置，默认 3）
-        let clickStreak = 0 // 连续"点了但没播起来"的 tick 数
-
         // 计时状态：按 video.currentTime 的真实增量累计，后台 tab 被节流（1 分钟一次 tick）也不会少算
         let lastCT = null // 上次 tick 时的 video.currentTime
         let lastCountAt = 0 // 上次计时时刻（毫秒）
+        let notPlayingSince = 0 // 本次未起播起始时间（用于超时后显示声音权限引导）
 
         // 每 WORKER_PROBE_INTERVAL：能拿到 video 时以 video 的 paused 状态为准（按钮显隐只作兜底）；
-        // 未播放 → 点击按钮；连续点击仍不播（每 tick = 2s，按 CLICK_STREAK_STEP 步进）：
-        //   clickStreak = CLICK_STREAK_STEP     → window.focus() + 提示 + video.muted = true（绕过自动播放限制）
-        //   clickStreak = CLICK_STREAK_STEP * 2 → 直接 video.play()
-        //   clickStreak = CLICK_STREAK_STEP * 3 → 刷新页面重试（主窗口起播超时另有关窗重开兜底）
+        // 未播放 → 点击播放按钮；若浏览器未放行有声自动播放（没有用户手势），不静音、不做点击阶梯，
+        // 而是在播放窗口顶部显示授予声音权限的引导，用户授权后下一个 tick 点击即可起播。
         probeTimer = setInterval(() => {
             const e = readEntry()
             if (!e) return // 不是本工具排进度的课，不打扰
@@ -376,7 +479,8 @@
             const playing = v ? !v.paused && !v.ended : !!el && !btnVisible(el)
 
             if (playing) {
-                clickStreak = 0
+                notPlayingSince = 0
+                hidePermTip()
                 const now = Date.now()
                 let delta = 0
                 if (v) {
@@ -399,6 +503,7 @@
             // 未在播放：清空计时基线，暂停时间不计
             lastCT = null
             lastCountAt = 0
+            if (!notPlayingSince) notPlayingSince = Date.now()
 
             if (!el && !v) {
                 // 按钮与视频都还没渲染：宽限期内等 SDK 初始化，超过则刷新重试
@@ -409,7 +514,10 @@
                 return
             }
 
-            clickStreak++
+            // 浏览器未放行有声自动播放（策略不是 allowed）或连续 6 秒仍未起播 → 显示授予声音权限的引导
+            const policy = getAutoplayPolicy()
+            if ((policy && policy !== 'allowed') || Date.now() - notPlayingSince > 6000) showPermTip()
+
             // 诊断信息：前台窗口也不等于有"用户手势"，Chrome 自动播放策略看的是 userActivation
             const ua = navigator.userActivation
             const diag =
@@ -421,43 +529,21 @@
                 (v ? ' paused=' + v.paused + ' muted=' + v.muted + ' ready=' + v.readyState : ' no-video')
 
             if (el && btnVisible(el)) {
-                // 连续点击不成功：多半是浏览器自动播放策略（没有用户手势）或窗口在后台/被遮挡。
-                // 先把 video 静音再点击：静音视频的自动播放总是被允许
-                if (clickStreak === CLICK_STREAK_STEP) {
-                    // 后台/最小化时浏览器会节流定时器并可能拦截自动播放，尝试把播放窗口提到前台
-                    try {
-                        window.focus()
-                    } catch (err) { }
-                    console.warn(
-                        logpre(),
-                        '连续点击未起播：若浏览器拦截了自动播放，可在站点设置里把本页「声音」改为允许，或保持播放窗口在前台:',
-                        e.data.className
-                    )
-                }
-                if (clickStreak >= CLICK_STREAK_STEP && v && !v.muted) {
-                    try {
-                        v.muted = true
-                    } catch (err) { }
-                    console.log(logpre(), '连续点击未起播，已静音视频以绕过自动播放限制:', e.data.className)
-                }
                 el.click()
                 console.log(logpre(), '点击播放(按钮可见):', e.data.className, diag)
-                // 点击仍无效 → 直接调 video.play() 兜底
-                if (clickStreak >= CLICK_STREAK_STEP * 2 && v && v.paused) forcePlay(v)
             } else if (v) {
-                // 按钮不可见但 video 确实暂停（播放器状态卡住）→ 直接尝试播放
-                if (clickStreak === 1) {
-                    console.log(logpre(), '播放器状态异常(按钮隐藏但 video 暂停)，尝试直接播放:', e.data.className, diag)
-                }
-                forcePlay(v)
+                // 按钮不可见但 video 确实暂停（播放器状态卡住）→ 直接尝试播放（不静音）
+                console.log(logpre(), '播放器状态异常(按钮隐藏但 video 暂停)，尝试直接播放:', e.data.className, diag)
+                try {
+                    const pr = v.play()
+                    if (pr && typeof pr.catch === 'function') {
+                        pr.catch((err) => {
+                            if (err && err.name === 'NotAllowedError') showPermTip()
+                        })
+                    }
+                } catch (err) { }
             } else {
                 console.log(logpre(), '未检测到可播放状态，等待下个周期:', e.data.className, diag)
-            }
-
-            // 连续 CLICK_STREAK_STEP * 3 个周期仍点不起来：刷新重试，避免永远卡在"点击播放"（主窗口另有关窗重开兜底）
-            if (clickStreak >= CLICK_STREAK_STEP * 3) {
-                clickStreak = 0
-                reloadForRetry('连续 ' + CLICK_STREAK_STEP * 3 + ' 个周期（' + CLICK_STREAK_STEP * 3 * 2 + 's）未起播: ' + e.data.className)
             }
         }, WORKER_PROBE_INTERVAL)
 
@@ -589,19 +675,16 @@
         return (
             '<div>' +
             '<span id="ph_close" class="el-icon-close" title="关闭" style="position:absolute;top:12px;right:12px;cursor:pointer;font-size:16px;color:#909399"></span>' +
-            '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px">' +
-            '刷课门数 <span class="el-input el-input--mini" style="width:64px"><input id="ph_count" class="el-input__inner" type="number" value="10" min="1" /></span>' +
-            '同时窗口数 <span class="el-input el-input--mini" style="width:58px"><input id="ph_conc" class="el-input__inner" type="number" value="3" min="1" /></span>' +
-            '起播重试步进 <span class="el-input el-input--mini" style="width:54px"><input id="ph_step" class="el-input__inner" type="number" value="3" min="1" /></span>' +
-            '</div>' +
-            '<div style="display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
+            '刷课门数 <span class="el-input el-input--mini" style="width:50px"><input id="ph_count" class="el-input__inner" type="number" value="10" min="1" /></span>' +
+            '同时窗口数 <span class="el-input el-input--mini" style="width:44px"><input id="ph_conc" class="el-input__inner" type="number" value="3" min="1" /></span>' +
             '<button id="ph_start" class="el-button el-button--primary el-button--mini">开始</button>' +
             '<button id="ph_stop" class="el-button el-button--danger el-button--mini" disabled>停止</button>' +
             '<button id="ph_clear" class="el-button el-button--danger el-button--mini">清除进度</button>' +
             '</div>' +
             '<div id="ph_hint" style="margin-bottom:6px;color:#909399;line-height:1.5">' +
-            '默认并发推荐 3；如果网络环境较差，请调小并发数并增大「起播重试步进」。' +
-            '（步进单位 2 秒：连续点不起来时，第 1×步进自动静音、2×步进直调 video.play()、3×步进刷新页面）' +
+            '<div>默认并发推荐 3；如果网络环境较差，请调小并发数。' +
+            '<span id="ph_perm_guide" style="color:#409eff;cursor:pointer;margin-left:8px;user-select:none">查看说明</span></div>' +
             '</div>' +
             '<div id="ph_status" style="margin-bottom:6px;color:#909399">等待开始…</div>' +
             '<table style="width:100%;border-collapse:collapse">' +
@@ -629,6 +712,7 @@
             '.cdsjxjy-notif .el-notification__content p{margin:0;}' +
             '.cdsjxjy-notif.cdsjxjy-hidden{display:none!important;}' +
             '.cdsjxjy-notif .el-button[disabled]{opacity:.5;cursor:not-allowed;}' +
+            '.cdsjxjy-notif .el-button + .el-button{margin-left:0!important;}' +
             '.cdsjxjy-notif input[type=number].el-input__inner{padding-left:6px!important;padding-right:2px!important;}'
         document.head.appendChild(st)
     }
@@ -681,11 +765,10 @@
         tbody = panel.querySelector('#ph_tbody')
         statusEl = panel.querySelector('#ph_status')
 
-        // 恢复上次保存的刷课门数、同时窗口数、起播重试步进
+        // 恢复上次保存的刷课门数、同时窗口数
         const savedSettings = getSettings()
         if (savedSettings.count != null) panel.querySelector('#ph_count').value = savedSettings.count
         if (savedSettings.conc != null) panel.querySelector('#ph_conc').value = savedSettings.conc
-        if (savedSettings.clickStep != null) panel.querySelector('#ph_step').value = savedSettings.clickStep
 
         panel.querySelector('#ph_close').onclick = () => {
             panelClosedHash = location.hash
@@ -694,6 +777,7 @@
         panel.querySelector('#ph_start').onclick = onStart
         panel.querySelector('#ph_stop').onclick = onStop
         panel.querySelector('#ph_clear').onclick = onClear
+        panel.querySelector('#ph_perm_guide').onclick = showPermissionGuide
 
         if (dragHandle) makeDraggable(panel, dragHandle)
         applyRouteVisibility()
@@ -703,7 +787,7 @@
         if (panel) return
         waitElement((EM) => {
             const node = createNotification(EM, {
-                title: '课程回放；刷课过程中请勿刷新页面，并允许本站弹窗',
+                title: '课程回放；刷课过程中请勿刷新页面，并允许本站打开窗口',
                 message: panelBodyHtml(),
                 customClass: 'cdsjxjy-notif',
             })
@@ -908,18 +992,134 @@
         }
     }
 
+    let wasOnReplayRoute = false
     function applyRouteVisibility() {
         applySurveyVisibility()
         if (!panel) return
         const match = location.hash.indexOf(TARGET_HASH) === 0
         if (match) {
             if (location.hash === panelClosedHash) return // 已在此路由手动关闭，保持隐藏
+            if (!wasOnReplayRoute) {
+                // 每次进入回放页都重新弹一次权限说明；点「知道了」之前不显示主面板
+                wasOnReplayRoute = true
+                permGuideShown = false
+                permGuideAcknowledged = false
+                maybeShowPermGuide()
+            }
+            if (!permGuideAcknowledged) {
+                panel.classList.add('cdsjxjy-hidden')
+                return
+            }
             // SPA 切换路由可能把面板从 DOM 移除，这里确保重新挂载
             if (!document.body.contains(panel)) document.body.appendChild(panel)
             panel.classList.remove('cdsjxjy-hidden')
         } else {
+            wasOnReplayRoute = false
             panelClosedHash = null // 离开该路由，重置关闭标记
             panel.classList.add('cdsjxjy-hidden')
+        }
+    }
+
+    // ---------- 权限设置说明（一次性弹窗，样式同 play.user.js 的使用步骤提示） ----------
+    let permGuideShown = false // 本次页面加载是否已自动弹过（只自动弹一次）
+    let permGuideAcknowledged = false // 用户是否已点「知道了」；未确认前主面板保持隐藏
+    const GUIDE_LINK_STYLE = 'color:#409eff;cursor:pointer;user-select:none'
+
+    function flashGuideLabel(el, text, ms) {
+        if (!el.dataset.label) el.dataset.label = el.textContent
+        el.textContent = text
+        clearTimeout(el._flashTimer)
+        el._flashTimer = setTimeout(() => (el.textContent = el.dataset.label), ms)
+    }
+
+    // 给说明弹窗里的「打开设置页」「复制设置页地址」「点击域名复制」绑定动作（弹窗内容是 innerHTML，需手动绑定）
+    function bindGuideActions() {
+        const boxes = document.querySelectorAll('#cdsjxjy-guide-box')
+        if (!boxes.length) return false
+        boxes.forEach((box) => {
+            box.querySelectorAll('[data-guide-act]').forEach((el) => {
+                if (el.getAttribute('data-bound')) return
+                el.setAttribute('data-bound', '1')
+                el.onclick = () => {
+                    const act = el.getAttribute('data-guide-act')
+                    if (act === 'open-sound' || act === 'open-popup') {
+                        const url = act === 'open-popup' ? getPopupPermissionUrl() : getSoundPermissionUrl()
+                        if (!openSettingsUrl(url)) {
+                            // 不支持 GM_openInTab 时退回复制
+                            copyText(url).then(
+                                () => flashGuideLabel(el, '已复制，请粘贴到地址栏', 3000),
+                                () => flashGuideLabel(el, '请手动打开：' + url, 3000)
+                            )
+                        }
+                    } else if (act === 'copy-host-sound' || act === 'copy-host-popup') {
+                        const host = act === 'copy-host-popup' ? 'www.cdsjxjy.cn' : 'view.csslcloud.net'
+                        copyText(host).then(
+                            () => flashGuideLabel(el, '已复制', 1500),
+                            () => flashGuideLabel(el, '请手动复制：' + host, 3000)
+                        )
+                    } else {
+                        const url = act === 'copy-popup' ? getPopupPermissionUrl() : getSoundPermissionUrl()
+                        copyText(url).then(
+                            () => flashGuideLabel(el, '已复制', 2000),
+                            () => flashGuideLabel(el, '请手动打开：' + url, 3000)
+                        )
+                    }
+                }
+            })
+        })
+        return true
+    }
+    function bindGuideActionsSoon(tries) {
+        if (bindGuideActions()) return
+        if ((tries || 0) < 30) setTimeout(() => bindGuideActionsSoon((tries || 0) + 1), 100)
+    }
+
+    function showPermissionGuide() {
+        const EM = (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow.ELEMENT) || null
+        if (!EM || !EM.MessageBox || typeof EM.MessageBox.alert !== 'function') return false
+        try {
+            const result = EM.MessageBox.alert(
+                '<div id="cdsjxjy-guide-box">' +
+                    '<p style="margin:0 0 6px">刷课会用到以下两个浏览器权限（点击域名可复制），遇到问题时点对应入口设置即可：</p>' +
+                    '<div style="line-height:1.7">' +
+                    '<div><b>1. 声音权限</b>（需添加 <b data-guide-act="copy-host-sound" title="点击复制" style="' + GUIDE_LINK_STYLE + '">view.csslcloud.net</b>）：播放窗口无法自动起播时，把该站的「声音」设为允许。' +
+                    '<div style="margin-top:2px">' +
+                    '<span data-guide-act="open-sound" style="' + GUIDE_LINK_STYLE + '">打开声音设置页</span>' +
+                    '<span data-guide-act="copy-sound" style="' + GUIDE_LINK_STYLE + ';margin-left:12px">复制设置页地址</span>' +
+                    '</div></div>' +
+                    '<div style="margin-top:10px"><b>2. 弹窗权限</b>（需添加 <b data-guide-act="copy-host-popup" title="点击复制" style="' + GUIDE_LINK_STYLE + '">www.cdsjxjy.cn</b>）：提示「弹窗被拦截」时，把主站的「弹出式窗口和重定向」设为允许。' +
+                    '<div style="margin-top:2px">' +
+                    '<span data-guide-act="open-popup" style="' + GUIDE_LINK_STYLE + '">打开弹窗设置页</span>' +
+                    '<span data-guide-act="copy-popup" style="' + GUIDE_LINK_STYLE + ';margin-left:12px">复制设置页地址</span>' +
+                    '</div></div>' +
+                    '</div>' +
+                    '<p style="color:#909399;margin:6px 0 0">「打开…设置页」没反应时，请用「复制设置页地址」粘贴到地址栏打开。</p>' +
+                    '</div>',
+                '刷课权限设置说明',
+                { confirmButtonText: '知道了', dangerouslyUseHTMLString: true }
+            )
+            bindGuideActionsSoon(0)
+            return result
+        } catch (err) {
+            console.warn(logpre(), '显示权限设置说明失败:', (err && err.message) || err)
+            return false
+        }
+    }
+    function maybeShowPermGuide() {
+        if (permGuideShown) return
+        if (location.hash.indexOf(TARGET_HASH) !== 0) return
+        permGuideShown = true
+        const result = showPermissionGuide()
+        if (result && typeof result.then === 'function') {
+            // Element UI 的 MessageBox.alert 返回 Promise；点「知道了」/关闭/ESC 后都放行主面板
+            const done = () => {
+                permGuideAcknowledged = true
+                applyRouteVisibility()
+            }
+            result.then(done, done)
+        } else {
+            // 无法弹窗（不支持 MessageBox / 老版本不返回 Promise）时不要挡住主面板
+            permGuideAcknowledged = true
         }
     }
 
@@ -988,10 +1188,86 @@
     let started = false
     let stopped = false
     let concurrency = 3 // 同时打开的播放窗口数（pump/monitorTick 共用，需在模块作用域），默认 3
-    let startTimeoutMs = getStartTimeoutMs() // 主窗口起播超时（ms），onStart 时按「起播重试步进」重新计算
     let renderTimer = null
     let monitorTimer = null
     let keepaliveTimer = null // 每 10min 请求一次列表接口，防止 token 失效
+    let monitorReady = false // 仅在列表/状态准备完成、monitor 开始工作后才响应进度变化事件
+
+    // ---------- 后台保活：Web Lock ----------
+    // Chrome 对隐藏标签页的 intensive throttling（5 分钟后定时器最多 1 分钟一次）有一条豁免：
+    // 页面持有 Web Lock。开始刷课后持有一个永不释放的锁，让兜底定时器尽量不被降频（不支持的浏览器只打日志）。
+    let keepAliveLockHeld = false
+    let keepAliveLockRelease = null
+    let keepAliveLockSeq = 0 // 防止“停止后立刻重新开始”时旧请求的回调覆盖新状态
+    let keepAliveWarned = false
+
+    function acquireKeepAliveLock() {
+        if (keepAliveLockHeld) return
+        const navs = [navigator]
+        if (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow.navigator) navs.push(unsafeWindow.navigator)
+        for (const n of navs) {
+            if (n && n.locks && typeof n.locks.request === 'function') {
+                keepAliveLockHeld = true
+                const seq = ++keepAliveLockSeq
+                try {
+                    n.locks
+                        .request('cdsjxjy-keepalive', () => new Promise((resolve) => {
+                            if (seq === keepAliveLockSeq) keepAliveLockRelease = resolve
+                        }))
+                        .then(
+                            () => {
+                                if (seq !== keepAliveLockSeq) return
+                                keepAliveLockHeld = false
+                                keepAliveLockRelease = null
+                            },
+                            (err) => {
+                                if (seq !== keepAliveLockSeq) return
+                                keepAliveLockHeld = false
+                                keepAliveLockRelease = null
+                                console.warn(logpre(), '持有 Web Lock 失败:', (err && err.message) || err)
+                            }
+                        )
+                } catch (err) {
+                    keepAliveLockHeld = false
+                    keepAliveLockRelease = null
+                    console.warn(logpre(), '持有 Web Lock 异常:', (err && err.message) || err)
+                }
+                return
+            }
+        }
+        if (!keepAliveWarned) {
+            keepAliveWarned = true
+            console.warn(logpre(), '当前浏览器不支持 Web Locks，无法缓解后台定时器节流')
+        }
+    }
+
+    function releaseKeepAliveLock() {
+        keepAliveLockSeq++
+        const release = keepAliveLockRelease
+        keepAliveLockRelease = null
+        keepAliveLockHeld = false
+        if (release) release()
+    }
+
+    // ---------- 进度变化事件驱动 ----------
+    // 播放窗口 worker 每次写进度都会触发 GM_addValueChangeListener（扩展消息回调，不受后台 timer 节流影响），
+    // 主窗口收到后立即跑一次 monitorTick()；另用 MONITOR_FALLBACK_INTERVAL 的低频定时器兜底。
+    let progressListenerBound = false
+    function bindProgressListener() {
+        if (progressListenerBound) return true
+        if (typeof GM_addValueChangeListener !== 'function') return false
+        try {
+            GM_addValueChangeListener(PROGRESS_KEY, function (name, oldVal, newVal, remote) {
+                if (remote === false || !monitorReady || stopped) return
+                monitorTick(true) // 只做调度判定；表格渲染交给 2s 的 renderTimer，避免每次进度变化都重绘
+            })
+            progressListenerBound = true
+            return true
+        } catch (err) {
+            console.warn(logpre(), '注册进度变化监听失败:', (err && err.message) || err)
+            return false
+        }
+    }
 
     async function onStart() {
         if (started) {
@@ -1001,17 +1277,12 @@
         stopped = false
         const totalCount = parseInt(panel.querySelector('#ph_count').value.trim(), 10)
         concurrency = parseInt(panel.querySelector('#ph_conc').value.trim(), 10) || 3
-        const clickStep = parseInt(panel.querySelector('#ph_step').value.trim(), 10) || DEFAULT_CLICK_STREAK_STEP
         if (!totalCount) {
             alert('请填写刷课门数')
             return
         }
-        saveSettings({ count: totalCount, conc: concurrency, clickStep })
-        startTimeoutMs = getStartTimeoutMs(clickStep)
-
-        // 点击开始后清除面板上的静态提示（#ph_hint）
-        const hintEl = panel.querySelector('#ph_hint')
-        if (hintEl) hintEl.remove()
+        saveSettings({ count: totalCount, conc: concurrency })
+        acquireKeepAliveLock()
 
         started = true
         panel.querySelector('#ph_start').disabled = true
@@ -1111,7 +1382,15 @@
             }
             setStatus('开始刷课…')
             pump()
-            monitorTimer = setInterval(monitorTick, WORKER_PROBE_INTERVAL)
+            const eventDriven = bindProgressListener()
+            monitorReady = true
+            monitorTimer = setInterval(monitorTick, eventDriven ? MONITOR_FALLBACK_INTERVAL : WORKER_PROBE_INTERVAL)
+            console.log(
+                logpre(),
+                eventDriven
+                    ? 'monitor 由进度变化事件驱动，兜底间隔 ' + MONITOR_FALLBACK_INTERVAL / 1000 + 's'
+                    : '未检测到 GM_addValueChangeListener，monitor 退回 ' + WORKER_PROBE_INTERVAL / 1000 + 's 轮询'
+            )
         } catch (e) {
             setStatus('出错：' + ((e && e.message) || e))
             finishRun()
@@ -1213,8 +1492,9 @@
         return true
     }
 
-    // 每 WORKER_PROBE_INTERVAL：读 watchedSec 判起播/到点关窗；窗口提前关闭则标记错误；空位则 pump
-    function monitorTick() {
+    // 读 watchedSec 判起播/到点关窗；窗口提前关闭则标记错误；空位则 pump
+    // skipRender=true 表示由进度变化事件触发，只做判定（表格渲染交给 renderTimer）
+    function monitorTick(skipRender) {
         if (stopped) return
         const p = getProgress()
         for (let i = active.length - 1; i >= 0; i--) {
@@ -1242,17 +1522,17 @@
                 closed = true
             }
 
-            // 起播超时：窗口仍开着，但开窗后 startTimeoutMs 内 watchedSec 一直没增长
+            // 起播超时：窗口仍开着，但开窗后 START_TIMEOUT_MS 内 watchedSec 一直没增长
             // （worker 反复"点击播放"却起不来，或进度里找不到记录）→ 关窗重开。
             // 没有这段的话 pendingStart 会一直为 true，pump 永远不开下一门，整个队列卡死。
-            if (!closed && !a.started && Date.now() - a.openedAt > startTimeoutMs) {
+            if (!closed && !a.started && Date.now() - a.openedAt > START_TIMEOUT_MS) {
                 closeWin(a.win)
                 active.splice(i, 1)
                 if (requeueCourse(c, '起播超时', '起播超时且重开次数用尽，跳过该课程:')) {
                     console.log(
                         logpre(),
                         '起播超时',
-                        startTimeoutMs / 1000,
+                        START_TIMEOUT_MS / 1000,
                         's，关窗重开(' + c.retries + '/' + MAX_START_RETRIES + '):',
                         c.className
                     )
@@ -1298,11 +1578,13 @@
         if (!stopped && !pumpBusy && queue.length === 0 && active.length === 0 && allDone) {
             finishRun('全部刷课完成')
         }
-        render()
+        if (!skipRender) render()
     }
 
     function finishRun(msg) {
         started = false
+        monitorReady = false
+        releaseKeepAliveLock()
         if (renderTimer) {
             clearInterval(renderTimer)
             renderTimer = null
